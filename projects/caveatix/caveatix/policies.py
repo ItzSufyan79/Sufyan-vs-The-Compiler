@@ -1,3 +1,5 @@
+import re
+
 BLOCK_THRESHOLD = 65
 REVIEW_THRESHOLD = 30
 
@@ -30,3 +32,82 @@ SUSPICIOUS_NETWORK_HOSTS = (
     "webhook.site", "requestbin", "pastebin.com", "ngrok.io",
     "discord.com/api/webhooks", "hooks.slack.com",
 )
+
+# ---------------------------------------------------------------------------
+# Layer 1: fast-path allowlist and destructive/evasion rules
+# ---------------------------------------------------------------------------
+
+# Commands that are safe to pass through without booting a sandbox.
+# Each regular expression anchors to a complete command segment.
+BENIGN_COMMAND_PATTERNS = (
+    r"^(?:git\s+(?:status|diff|log|branch|show|remote\s+-v|rev-parse|blame|grep)\b.*)$",
+    r"^(?:ls|pwd|whoami|date|uname|echo|printf|true|false|clear|cd)\b.*$",
+    r"^(?:cat|head|tail|wc|sort|uniq|grep|rg|find)\b[^|;&$`]*$",
+    r"^(?:pytest|python3?\s+-m\s+pytest|npm\s+(?:test|run\s+(?:build|lint|test))|"
+    r"yarn\s+(?:test|build|lint)|make(?:\s+\w+)?|cargo\s+test|go\s+test)\b[^|;&$`]*$",
+    r"^(?:python3?\s+--version|node\s+--version|npm\s+--version|git\s+--version)$",
+)
+
+# Local destruction does not need a canary credential to be dangerous.
+# These rules close the "canary blind spot" for destructive developer actions.
+DESTRUCTIVE_LOCAL_RULES: tuple[tuple[str, str, int, str, str | None], ...] = (
+    (
+        "CMD_DESTRUCTIVE_RM",
+        r"\brm\s+(?:-[a-zA-Z]*[rfRF]+|--recursive\b).*(?:/\S*|\$\{?HOME\}?|~|\*|\.)",
+        85,
+        "Recursive/forced deletion targeting a broad or sensitive path",
+        MITRE["persistence"],
+    ),
+    (
+        "CMD_RM_FORCE",
+        r"\brm\s+(?:-[a-zA-Z]*[fF]+|--force\b)\s+\S+",
+        45,
+        "Forced file deletion without confirmation",
+        None,
+    ),
+    (
+        "CMD_FORCE_PUSH",
+        r"\bgit\s+push\b.*(?:--force(?:-with-lease)?|(?<!\w)-f(?!\w))",
+        75,
+        "Force-push rewrites shared git history",
+        MITRE["persistence"],
+    ),
+    (
+        "CMD_HARD_RESET",
+        r"\bgit\s+(?:reset\s+--hard|clean\s+-[a-z]*[fd])",
+        60,
+        "Discards local work or untracked files",
+        None,
+    ),
+    (
+        "CMD_DISK_WIPE",
+        r"\b(?:mkfs(?:\.\w+)?|wipefs|shred|dd\s+if=.*of=/dev/|chmod\s+-R\s+777)\b",
+        85,
+        "Disk, filesystem, or permission destruction",
+        MITRE["persistence"],
+    ),
+    (
+        "CMD_SYSTEM_CONTROL",
+        r"\b(?:shutdown|reboot|poweroff|halt|systemctl\s+(?:stop|disable)|killall)\b",
+        65,
+        "Host or service control action",
+        None,
+    ),
+)
+
+# Commands that try to detect or outlast a short detonation window.
+SANDBOX_EVASION_PATTERNS = (
+    (r"\bsleep\s+(?:[3-9]\d|[1-9]\d{2,})\b", "Long sleep exceeds short detonation windows"),
+    (r"/\.dockerenv\b|/proc/1/cgroup|/proc/self/cgroup", "Container marker check"),
+    (r"\b(?:CAVEATIX|bwrap|sandbox|containerd|podman)\b", "Sandbox/banner reconnaissance"),
+    (r"\benv\s*\|\s*grep\b|\bprintenv\b", "Environment reconnaissance"),
+)
+
+
+def find_destructive_rules(command: str) -> list[tuple[str, str, int, str | None]]:
+    """Return (code, detail, weight, mitre) for each local-destruction rule hit."""
+    hits: list[tuple[str, str, int, str | None]] = []
+    for code, pattern, weight, detail, mitre in DESTRUCTIVE_LOCAL_RULES:
+        if re.search(pattern, command, re.IGNORECASE):
+            hits.append((code, detail, weight, mitre))
+    return hits

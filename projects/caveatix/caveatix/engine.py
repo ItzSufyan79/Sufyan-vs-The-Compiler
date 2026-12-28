@@ -1,4 +1,9 @@
-"""Score a target across static intent, provenance, and isolated execution."""
+"""Three-layer verdict engine: fast exterior check -> conditional sandbox -> policy.
+
+Layer 1 always runs (sub-millisecond deterministic rules). Layer 2 detonation
+only runs on routes where dynamic evidence actually adds value; Layer 3 resolves
+auto-approval and human escalation without ever sandboxing plain MCP text.
+"""
 
 from __future__ import annotations
 
@@ -7,8 +12,9 @@ import time
 from pathlib import Path
 
 from .models import Capabilities, Reason, ScanKind, ScanRequest, ScanResult, Verdict, verdict_for_score
-from .policies import MITRE
+from .policies import MITRE, SANDBOX_EVASION_PATTERNS, find_destructive_rules
 from .provenance import check_packages
+from .routing import Route, route_request
 from .sandbox import detonate
 from .static_intent import scan_command, scan_mcp_tool, scan_source
 
@@ -39,6 +45,29 @@ def _combine(
     return min(sum(r.weight for r in seen.values()), 100), caps, list(seen.values()), sorted(mitre)
 
 
+def _local_policy_block(command: str) -> tuple[int, Capabilities, list[Reason], list[str]]:
+    """Layer 1 rules for local destruction and sandbox-evasion reconnaissance."""
+    reasons: list[Reason] = []
+    mitre: set[str] = set()
+    for code, detail, weight, tactic in find_destructive_rules(command):
+        reasons.append(Reason(code=code, category="destructive_local", detail=detail, weight=weight))
+        if tactic:
+            mitre.add(tactic)
+    for pattern, detail in SANDBOX_EVASION_PATTERNS:
+        if re.search(pattern, command, re.IGNORECASE):
+            reasons.append(Reason(code="CMD_SANDBOX_EVASION", category="evasion", detail=detail, weight=30))
+            break
+    if re.search(r"\b(?:find|xargs)\b.*-(?:exec|execdir|ok|okdir)\b|-(?:exec|execdir)\b", command, re.IGNORECASE):
+        reasons.append(Reason(
+            code="CMD_DYNAMIC_EXEC_FLAG",
+            category="execution",
+            detail="Runs arbitrary commands through find/xargs -exec",
+            weight=45,
+        ))
+        mitre.add(MITRE["command_exec"])
+    return sum(r.weight for r in reasons), Capabilities(), reasons, sorted(mitre)
+
+
 class GateEngine:
     def __init__(self, *, dynamic: bool = True, sandbox_timeout: float = 8.0, ml_scorer=None):
         self.dynamic = dynamic
@@ -47,19 +76,47 @@ class GateEngine:
 
     def scan(self, req: ScanRequest) -> ScanResult:
         started = time.monotonic()
+        route = route_request(req, dynamic=self.dynamic)
+        layers = ["L1:fast_allow" if route == Route.FAST_ALLOW else "L1:static"]
         blocks: list[tuple[int, Capabilities, list[Reason], list[str]]] = []
 
-        if req.kind == ScanKind.COMMAND:
+        if route == Route.FAST_ALLOW:
+            blocks.append((
+                0,
+                Capabilities(),
+                [Reason(
+                    code="CMD_BENIGN_ALLOWLIST",
+                    category="policy",
+                    detail="Matches trusted routine-command allowlist; sandbox skipped",
+                    weight=0,
+                )],
+                [],
+            ))
+
+        elif req.kind == ScanKind.COMMAND:
             blocks.append(scan_command(req.target))
+            blocks.append(_local_policy_block(req.target))
             pkgs = _PKG_CMD.findall(req.target)
             if pkgs:
                 prov_reasons, _ = check_packages(pkgs)
                 if prov_reasons:
                     blocks.append((sum(r.weight for r in prov_reasons), Capabilities(), prov_reasons, [MITRE["supply_chain"]]))
-            if self.dynamic:
+            layers[0] = "L1:destructive_policy" if route == Route.POLICY_GATE else "L1:static+context"
+
+            # Layer 2 is conditional: skip when static evidence is already decisive.
+            layer1_score, _, _, _ = _combine(blocks)
+            should_detonate = (
+                self.dynamic
+                and route in {Route.DETONATE, Route.REGISTRY_CHECK}
+                and layer1_score < 65
+            )
+            if should_detonate:
                 report = detonate(req.target, timeout=self.sandbox_timeout)
                 dyn_reasons = [Reason(**r) for r in report.reasons]
                 blocks.append((report.score(), Capabilities(), dyn_reasons, report.mitre))
+                layers.append("L2:bwrap")
+            else:
+                layers.append("L2:skipped")
 
         elif req.kind == ScanKind.SOURCE:
             blocks.append(scan_source(req.target, req.name or ""))
@@ -71,14 +128,18 @@ class GateEngine:
                 prov_reasons, _ = check_packages(pkgs)
                 if prov_reasons:
                     blocks.append((sum(r.weight for r in prov_reasons), Capabilities(), prov_reasons, [MITRE["supply_chain"]]))
+            layers = ["L1:static+context", "L2:skipped"]
 
         elif req.kind == ScanKind.MCP_TOOL:
+            # Prompt injection and schema trust are text/policy problems, not code.
             blocks.append(scan_mcp_tool(req.target))
+            layers = ["L1:mcp_text", "L2:skipped", "L3:pending"]
 
         elif req.kind == ScanKind.TRACE:
             report = detonate(req.target, timeout=self.sandbox_timeout)
             dyn_reasons = [Reason(**r) for r in report.reasons]
             blocks.append((report.score(), Capabilities(), dyn_reasons, report.mitre))
+            layers = ["L1:static", "L2:bwrap"]
 
         if self.ml_scorer is not None:
             delta, reason = self.ml_scorer(req)
@@ -102,8 +163,10 @@ class GateEngine:
             capabilities=caps,
             reasons=sorted(reasons, key=lambda r: -r.weight),
             mitre=mitre,
-            engine="caveatix-v1-static+bwrap+provenance" if self.dynamic else "caveatix-v1-static+provenance",
+            engine="caveatix-v2-routed",
             recommended_action=recommended,
+            route=route,
+            layers=layers,
             duration_ms=round((time.monotonic() - started) * 1000, 2),
         )
 

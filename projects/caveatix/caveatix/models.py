@@ -42,6 +42,7 @@ class ScanRequest(BaseModel):
     target: str = Field(min_length=1)
     name: str | None = None
     metadata: dict[str, Any] = Field(default_factory=dict)
+    session_id: str | None = None
 
 
 class ScanResult(BaseModel):
@@ -55,6 +56,8 @@ class ScanResult(BaseModel):
     mitre: list[str] = Field(default_factory=list)
     engine: str
     recommended_action: str
+    route: str = "static_only"
+    layers: list[str] = Field(default_factory=list)
     created_at: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
     duration_ms: float = 0.0
 

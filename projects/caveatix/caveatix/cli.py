@@ -19,6 +19,7 @@ def _print(result, as_json: bool) -> None:
         return
     badge = result.verdict.value.upper()
     print(f"[{badge}] score={result.score}  kind={result.kind}  engine={result.engine}")
+    print(f"  route: {result.route}  layers: {' -> '.join(result.layers)}  {result.duration_ms}ms")
     print(f"  action: {result.recommended_action}")
     caps = [k for k, v in result.capabilities.model_dump().items() if v]
     if caps:
