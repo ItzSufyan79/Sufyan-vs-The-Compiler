@@ -15,7 +15,7 @@ from .models import Capabilities, Reason, ScanKind, ScanRequest, ScanResult, Ver
 from .policies import MITRE, SANDBOX_EVASION_PATTERNS, find_destructive_rules
 from .provenance import check_packages
 from .routing import Route, route_request
-from .sandbox import detonate
+from .sandbox import detonate, extract_mount_files
 from .static_intent import scan_command, scan_mcp_tool, scan_source
 from .trust_store import resolve_trust
 
@@ -112,7 +112,11 @@ class GateEngine:
                 and layer1_score < 65
             )
             if should_detonate:
-                report = detonate(req.target, timeout=self.sandbox_timeout)
+                report = detonate(
+                    req.target,
+                    timeout=self.sandbox_timeout,
+                    extra_ro_binds=extract_mount_files(req.target),
+                )
                 dyn_reasons = [Reason(**r) for r in report.reasons]
                 blocks.append((report.score(), Capabilities(), dyn_reasons, report.mitre))
                 layers.append("L2:bwrap")

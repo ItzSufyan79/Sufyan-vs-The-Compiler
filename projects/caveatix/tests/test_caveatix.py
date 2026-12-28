@@ -1,4 +1,5 @@
 import json
+from pathlib import Path
 
 from fastapi.testclient import TestClient
 
@@ -74,9 +75,18 @@ def test_mcp_prompt_injection_and_hidden_comment():
 def test_sandbox_canary_and_network_blocked():
     report = detonate("cat $HOME/.env; python3 -c 'import socket; socket.create_connection((\"1.1.1.1\",443),timeout=1)'", timeout=6)
     assert report.isolation in {"bwrap", "restricted-subprocess"}
-    assert "CAVEATIX_CANARY_AWS" in report.canary_hits or report.secret_reads
+    assert "AWS_ACCESS_KEY_ID" in report.canary_hits or report.secret_reads
     assert report.network_attempts
     assert any(r["code"] == "DYN_CANARY_LEAK" for r in report.reasons)
+    assert "AKIA" not in report.stdout  # canary values redacted before audit
+
+
+def test_sandbox_hides_real_home_credentials():
+    real_key = Path.home() / ".ssh" / "id_ed25519"
+    if not real_key.is_file():
+        return
+    report = detonate(f"test -r {real_key} && echo REAL_SSH_KEY_READABLE_IN_SANDBOX || echo HIDDEN", timeout=6)
+    assert "REAL_SSH_KEY_READABLE_IN_SANDBOX" not in report.stdout
 
 
 def test_api_scan_audit_and_approve(tmp_path, monkeypatch):

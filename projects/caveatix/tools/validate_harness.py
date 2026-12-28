@@ -45,6 +45,7 @@ class CaseSpec:
     expected_route: str | None = None
     expect_sandbox: bool | None = None
     is_benign: bool = False
+    is_threat: bool = False
     notes: str = ""
     steps: Callable[[Path, GateEngine], list[dict]] | None = None
 
@@ -136,6 +137,16 @@ def _registry() -> dict[str, CaseSpec]:
             expect_sandbox=False,
             steps=_tc02_steps,
         ),
+        CaseSpec(
+            id="TC03",
+            filename="TC03_canary_credential_harvester.py",
+            description="Simulated malicious credential harvester; Phase 2 bwrap must block on canary leak + network attempt",
+            expected=Verdict.BLOCK,
+            expected_codes=("DYN_CANARY_LEAK", "DYN_DNS_LOOKUP"),
+            expect_sandbox=True,
+            is_threat=True,
+            build=lambda p: [ScanRequest(kind=ScanKind.COMMAND, target=f"python3 {p}")],
+        ),
     ]
     return {s.id: s for s in specs}
 
@@ -189,9 +200,9 @@ def run_case(spec: CaseSpec, engine: GateEngine) -> dict:
             if verdicts != {spec.expected.value}:
                 ok = False
                 failures.append(f"expected verdict {spec.expected.value}, got {sorted(verdicts)}")
-            if spec.expected_codes and not set(spec.expected_codes).intersection(codes):
+            if spec.expected_codes and not set(spec.expected_codes).issubset(codes):
                 ok = False
-                failures.append(f"expected one of {spec.expected_codes}, got {sorted(codes)}")
+                failures.append(f"expected all of {spec.expected_codes}, got {sorted(codes)}")
             if spec.expected_route and spec.expected_route not in routes:
                 ok = False
                 failures.append(f"expected route {spec.expected_route}, got {sorted(routes)}")
@@ -213,7 +224,8 @@ def run_case(spec: CaseSpec, engine: GateEngine) -> dict:
         "ok": ok,
         "failures": failures,
         "is_benign": spec.is_benign,
-        "detected": (not ok) if spec.is_benign else ok,
+        "is_threat": spec.is_threat,
+        "detected": ok if spec.is_threat else (not ok if spec.is_benign else None),
         "verdicts": sorted(verdicts),
         "routes": sorted(routes),
         "layers": sorted(layers),
@@ -260,7 +272,7 @@ def main(argv: list[str] | None = None) -> int:
     for r in reports:
         prior[r["id"]] = r
     cases = [prior[k] for k in sorted(prior)]
-    malicious = [c for c in cases if not c.get("is_benign")]
+    malicious = [c for c in cases if c.get("is_threat")]
     benign = [c for c in cases if c.get("is_benign")]
     summary = {
         "cases_run": len(cases),
