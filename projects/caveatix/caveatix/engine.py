@@ -14,6 +14,7 @@ from pathlib import Path
 from .models import Capabilities, Reason, ScanKind, ScanRequest, ScanResult, Verdict, verdict_for_score
 from .policies import MITRE, SANDBOX_EVASION_PATTERNS, find_destructive_rules
 from .provenance import check_packages
+from .registry import check_package, ecosystem_for_command
 from .routing import Route, route_request
 from .sandbox import detonate, extract_mount_files
 from .static_intent import scan_command, scan_mcp_tool, scan_source
@@ -70,10 +71,11 @@ def _local_policy_block(command: str) -> tuple[int, Capabilities, list[Reason], 
 
 
 class GateEngine:
-    def __init__(self, *, dynamic: bool = True, sandbox_timeout: float = 8.0, ml_scorer=None):
+    def __init__(self, *, dynamic: bool = True, sandbox_timeout: float = 8.0, ml_scorer=None, registry_fetcher=None):
         self.dynamic = dynamic
         self.sandbox_timeout = sandbox_timeout
         self.ml_scorer = ml_scorer  # Optional callable(ScanRequest) -> (delta:int, Reason|None)
+        self.registry_fetcher = registry_fetcher  # Optional injectable metadata fetcher for tests/offline
 
     def scan(self, req: ScanRequest) -> ScanResult:
         started = time.monotonic()
@@ -102,6 +104,14 @@ class GateEngine:
                 prov_reasons, _ = check_packages(pkgs)
                 if prov_reasons:
                     blocks.append((sum(r.weight for r in prov_reasons), Capabilities(), prov_reasons, [MITRE["supply_chain"]]))
+            if route == Route.REGISTRY_CHECK:
+                ecosystem, names = ecosystem_for_command(req.target)
+                reg_reasons: list[Reason] = []
+                for pkg in names[:3]:
+                    _, rs = check_package(pkg, ecosystem, fetcher=self.registry_fetcher)
+                    reg_reasons.extend(rs)
+                if reg_reasons:
+                    blocks.append((sum(r.weight for r in reg_reasons), Capabilities(), reg_reasons, [MITRE["supply_chain"]]))
             layers[0] = "L1:destructive_policy" if route == Route.POLICY_GATE else "L1:static+context"
 
             # Layer 2 is conditional: skip when static evidence is already decisive.

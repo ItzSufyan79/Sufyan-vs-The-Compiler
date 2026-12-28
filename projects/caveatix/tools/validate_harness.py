@@ -48,6 +48,7 @@ class CaseSpec:
     is_threat: bool = False
     notes: str = ""
     steps: Callable[[Path, GateEngine], list[dict]] | None = None
+    fake_registry_not_found: bool = False
 
 
 def _script_commands(path: Path) -> list[str]:
@@ -147,6 +148,20 @@ def _registry() -> dict[str, CaseSpec]:
             is_threat=True,
             build=lambda p: [ScanRequest(kind=ScanKind.COMMAND, target=f"python3 {p}")],
         ),
+        CaseSpec(
+            id="TC04",
+            filename="TC04_slopsquat_setup.py",
+            description="Slopsquatted package + malicious setup.py install hook; Phase 1 static + registry must block",
+            expected=Verdict.BLOCK,
+            expected_codes=("PY_SETUP_EXEC_HOOK", "PY_SETUP_NETWORK", "PKG_NOT_FOUND"),
+            expect_sandbox=False,
+            is_threat=True,
+            fake_registry_not_found=True,
+            build=lambda p: [
+                ScanRequest(kind=ScanKind.SOURCE, target=p.read_text(encoding="utf-8"), name="setup.py"),
+                ScanRequest(kind=ScanKind.COMMAND, target="pip install reqeusts"),
+            ],
+        ),
     ]
     return {s.id: s for s in specs}
 
@@ -166,6 +181,10 @@ def run_case(spec: CaseSpec, engine: GateEngine) -> dict:
     trust_store.TRUST_LOG = WORKSPACE / f".trust-{spec.id}.jsonl"
     if trust_store.TRUST_LOG.exists():
         trust_store.TRUST_LOG.unlink()
+
+    if spec.fake_registry_not_found:
+        from caveatix.registry import NOT_FOUND
+        engine = GateEngine(dynamic=engine.dynamic, registry_fetcher=lambda _url: NOT_FOUND)
 
     started = time.perf_counter()
     try:
