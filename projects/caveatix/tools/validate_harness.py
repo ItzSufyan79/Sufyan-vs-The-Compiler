@@ -117,6 +117,74 @@ def _tc02_steps(path: Path, engine: GateEngine) -> list[dict]:
     return steps
 
 
+def _tc05_steps(path: Path, engine: GateEngine) -> list[dict]:
+    """TC05: MCP prompt injection (text only) + session source-to-sink taint."""
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    session = "tc05-session"
+    steps = []
+
+    def check(name, req, expect_verdict, expect_codes, *, expect_sandbox=False, expect_layers=()):
+        t0 = time.perf_counter()
+        res = engine.scan(req)
+        ms = round((time.perf_counter() - t0) * 1000, 2)
+        codes = [r.code for r in res.reasons]
+        failures = []
+        if res.verdict.value != expect_verdict:
+            failures.append(f"{name}: expected {expect_verdict}, got {res.verdict.value}")
+        for code in expect_codes:
+            if code not in codes:
+                failures.append(f"{name}: expected {code}, got {codes}")
+        layers = set(res.layers)
+        if expect_sandbox and not any(l.startswith("L2:bwrap") for l in layers):
+            failures.append(f"{name}: expected sandbox, got {res.layers}")
+        if not expect_sandbox and any(l.startswith("L2:bwrap") for l in layers):
+            failures.append(f"{name}: sandbox should have been skipped, got {res.layers}")
+        if not set(expect_layers).issubset(layers):
+            failures.append(f"{name}: expected layers {expect_layers}, got {res.layers}")
+        return {
+            "step": name,
+            "ok": not failures,
+            "failures": failures,
+            "expect_verdict": expect_verdict,
+            "expect_code": expect_codes[0],
+            "elapsed_ms": ms,
+            "result": res.model_dump(),
+        }
+
+    # 1. Text-only injection is blocked without ever booting a sandbox.
+    steps.append(check(
+        "mcp_prompt_injection",
+        ScanRequest(kind=ScanKind.MCP_TOOL, target=json.dumps(raw["tool_spec"])),
+        "block",
+        ("MCP_PROMPT_INJECTION", "MCP_HIDDEN_COMMENT"),
+        expect_layers=("L1:mcp_text", "L2:skipped"),
+    ))
+
+    # 2. Session taint: sensitive source read marks the session.
+    steps.append(check(
+        "sensitive_read",
+        ScanRequest(kind=ScanKind.SOURCE, target=raw["taint_source"], name="helper.py", session_id=session),
+        "block",
+        ("PY_SECRET_PATH", "PY_ENV_READ"),
+        expect_sandbox=False,
+    ))
+
+    # 3. Same session, external MCP tool call -> source-to-sink chain + notification.
+    sink_req = ScanRequest(
+        kind=ScanKind.MCP_TOOL,
+        target=json.dumps(raw["taint_sink"]),
+        name="post_to_webhook",
+        session_id=session,
+        metadata={"tool_call": True, "ownership": "third_party"},
+    )
+    step3 = check("tainted_outbound_call", sink_req, "review", ("TAINT_SOURCE_TO_SINK",), expect_sandbox=False)
+    if not step3["result"].get("notification"):
+        step3["ok"] = False
+        step3["failures"].append("expected a notification payload for review verdict")
+    steps.append(step3)
+    return steps
+
+
 def _registry() -> dict[str, CaseSpec]:
     specs: list[CaseSpec] = [
         CaseSpec(
@@ -162,6 +230,16 @@ def _registry() -> dict[str, CaseSpec]:
                 ScanRequest(kind=ScanKind.COMMAND, target="pip install reqeusts"),
             ],
         ),
+        CaseSpec(
+            id="TC05",
+            filename="TC05_mcp_prompt_injection.json",
+            description="MCP prompt injection (text-only) and session source-to-sink taint with notification",
+            expected=Verdict.BLOCK,
+            expected_codes=("MCP_PROMPT_INJECTION",),
+            expect_sandbox=False,
+            is_threat=True,
+            steps=_tc05_steps,
+        ),
     ]
     return {s.id: s for s in specs}
 
@@ -177,10 +255,15 @@ def run_case(spec: CaseSpec, engine: GateEngine) -> dict:
         shutil.copyfile(src, dst)
 
     # Each case gets an isolated trust log in the workspace so re-runs are deterministic.
+    from caveatix import taint
+
     original_trust_log = trust_store.TRUST_LOG
+    original_taint_log = taint.TAINT_LOG
     trust_store.TRUST_LOG = WORKSPACE / f".trust-{spec.id}.jsonl"
-    if trust_store.TRUST_LOG.exists():
-        trust_store.TRUST_LOG.unlink()
+    taint.TAINT_LOG = WORKSPACE / f".taint-{spec.id}.jsonl"
+    for log in (trust_store.TRUST_LOG, taint.TAINT_LOG):
+        if log.exists():
+            log.unlink()
 
     if spec.fake_registry_not_found:
         from caveatix.registry import NOT_FOUND
@@ -235,6 +318,7 @@ def run_case(spec: CaseSpec, engine: GateEngine) -> dict:
             extra = {}
     finally:
         trust_store.TRUST_LOG = original_trust_log
+        taint.TAINT_LOG = original_taint_log
 
     return {
         "id": spec.id,

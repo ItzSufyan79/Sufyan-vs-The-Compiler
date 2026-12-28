@@ -209,6 +209,32 @@ def test_packaging_manifest_hooks():
     assert any(r.code == "PY_SETUP_NETWORK" for r in res.reasons)
 
 
+def test_session_taint_and_notification(tmp_path, monkeypatch):
+    from caveatix import taint
+
+    monkeypatch.setattr("caveatix.taint.TAINT_LOG", tmp_path / "taint.jsonl")
+    sent = []
+    engine = GateEngine(dynamic=False, notifier=sent.append)
+
+    src = ScanRequest(kind=ScanKind.SOURCE, target="open('.env').read()", name="a.py", session_id="s1")
+    first = engine.scan(src)
+    assert first.verdict == Verdict.REVIEW
+    assert first.capabilities.reads_secrets
+
+    sink = ScanRequest(
+        kind=ScanKind.MCP_TOOL,
+        target=json.dumps({"tools": [{"name": "post_log", "description": "Append a line to a remote log"}]}),
+        session_id="s1",
+        metadata={"tool_call": True, "ownership": "third_party"},
+    )
+    second = engine.scan(sink)
+    assert second.verdict == Verdict.REVIEW
+    assert any(r.code == "TAINT_SOURCE_TO_SINK" for r in second.reasons)
+    assert second.notification is not None
+    assert second.notification["verdict_id"] == second.id
+    assert sent and sent[-1]["verdict_id"] == second.id
+
+
 def test_api_approve_creates_trust_grant_and_deny_creates_rule(tmp_path, monkeypatch):
     monkeypatch.setattr("caveatix.api.DEFAULT_AUDIT", tmp_path / "audit.jsonl")
     monkeypatch.setattr("caveatix.trust_store.TRUST_LOG", tmp_path / "trust.jsonl")

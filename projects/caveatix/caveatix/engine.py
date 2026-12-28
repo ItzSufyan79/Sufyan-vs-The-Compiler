@@ -18,6 +18,8 @@ from .registry import check_package, ecosystem_for_command
 from .routing import Route, route_request
 from .sandbox import detonate, extract_mount_files
 from .static_intent import scan_command, scan_mcp_tool, scan_source
+from .notification import build_notification, dispatch
+from .taint import evaluate as evaluate_taint
 from .trust_store import resolve_trust
 
 _PKG_CMD = re.compile(
@@ -71,11 +73,22 @@ def _local_policy_block(command: str) -> tuple[int, Capabilities, list[Reason], 
 
 
 class GateEngine:
-    def __init__(self, *, dynamic: bool = True, sandbox_timeout: float = 8.0, ml_scorer=None, registry_fetcher=None):
+    def __init__(
+        self,
+        *,
+        dynamic: bool = True,
+        sandbox_timeout: float = 8.0,
+        ml_scorer=None,
+        registry_fetcher=None,
+        taint_enabled: bool = True,
+        notifier=None,
+    ):
         self.dynamic = dynamic
         self.sandbox_timeout = sandbox_timeout
         self.ml_scorer = ml_scorer  # Optional callable(ScanRequest) -> (delta:int, Reason|None)
         self.registry_fetcher = registry_fetcher  # Optional injectable metadata fetcher for tests/offline
+        self.taint_enabled = taint_enabled
+        self.notifier = notifier
 
     def scan(self, req: ScanRequest) -> ScanResult:
         started = time.monotonic()
@@ -187,13 +200,44 @@ class GateEngine:
                     verdict = Verdict.REVIEW
                 layers.append("L3:one_time_approval")
 
+        # Layer 3 session taint: sensitive read -> outbound action in one session.
+        notification = None
+        if self.taint_enabled and (req.session_id or (req.metadata or {}).get("session_id")):
+            taint = evaluate_taint(req, ScanResult(
+                kind=req.kind.value,
+                target_preview=req.target[:240],
+                verdict=verdict,
+                score=score,
+                capabilities=caps,
+                reasons=reasons,
+                mitre=mitre,
+                engine="caveatix-v2-routed",
+                recommended_action="pending",
+            ))
+            if taint.reason is not None and not auto_approved:
+                # If static/trust rules already escalated, taint is supporting
+                # evidence (weight 0) instead of double-counting into a block.
+                already_escalated = verdict in {Verdict.REVIEW, Verdict.BLOCK}
+                evidence = taint.reason.model_copy(update={"weight": 0 if already_escalated else taint.reason.weight})
+                reasons = [evidence] + reasons
+                score = min(100, score + evidence.weight)
+                if verdict == Verdict.ALLOW:
+                    verdict = Verdict.REVIEW
+                if "L3:session_taint" not in layers:
+                    layers.append("L3:session_taint")
+
+        if verdict == Verdict.REVIEW and notification is None:
+            notification = build_notification(
+                "pending", verdict.value, [r.code for r in reasons], route=route
+            )
+
         recommended = {
             Verdict.ALLOW: "allow execution",
             Verdict.REVIEW: "require human approval before execution",
             Verdict.BLOCK: "deny execution and inspect the target",
         }[verdict]
 
-        return ScanResult(
+        result = ScanResult(
             kind=req.kind.value,
             target_preview=req.target[:240],
             verdict=verdict,
@@ -206,8 +250,16 @@ class GateEngine:
             route=route,
             layers=layers,
             auto_approved=auto_approved,
+            notification=notification,
             duration_ms=round((time.monotonic() - started) * 1000, 2),
         )
+        if notification is not None:
+            notification["verdict_id"] = result.id
+            notification["approve"] = f"caveatix trust allow {result.id}"
+            notification["deny"] = f"caveatix trust deny {result.id}"
+            result.notification = notification
+            dispatch(notification, self.notifier)
+        return result
 
 
 def scan_file(path: str | Path, *, dynamic: bool = False, ml_scorer=None) -> ScanResult:

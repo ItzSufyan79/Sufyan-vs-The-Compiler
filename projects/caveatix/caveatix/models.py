@@ -59,6 +59,7 @@ class ScanResult(BaseModel):
     route: str = "static_only"
     layers: list[str] = Field(default_factory=list)
     auto_approved: bool = False
+    notification: dict[str, Any] | None = None
     created_at: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
     duration_ms: float = 0.0
 

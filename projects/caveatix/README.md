@@ -21,13 +21,15 @@ Phase 2 - Conditional isolated detonation (uncertain code only)
    |-- bwrap: restricted root, no network, canaries, Python trace probe
    |-- canary hit / malicious trace ------------> BLOCK
         |
-Phase 3 - Auto-approval + one-time human trust
+Phase 3 - Auto-approval + one-time human trust + session taint
    |-- matching pinned trust grant -------------> ALLOW (auto_approved=true)
    |-- unknown user-owned MCP toolkit ----------> ONE prompt, then remember
    |-- schema/capability change ----------------> fresh prompt with exact diff
+   |-- sensitive read -> outbound action -------> REVIEW + source->sink chain
    |-- persistent human deny -------------------> BLOCK
+   |-- unresolved REVIEW -----------------------> notification with approve/deny commands
         |
-   verdict + route + layers + append-only JSONL audit/trust logs
+   verdict + route + layers + append-only JSONL audit/trust/taint logs
 ```
 
 Verdict thresholds: `score >= 65` -> `block`, `>= 30` -> `review`, else `allow`. Any canary credential appearing in dynamic output forces `block`.
@@ -40,7 +42,9 @@ python3 -m venv .venv && . .venv/bin/activate
 pip install -e '.[dev]'
 ```
 
-Bubblewrap (`bwrap`) enables real isolation. Without it, detonation still runs with sanitized env and canary files, and the report labels isolation as `restricted-subprocess`.
+Bubblewrap (`bwrap`) is the default Phase 2 backend on Linux: restricted root view (only `/usr`, `/bin`, `/lib`, `/etc` read-only; real `/home`, `/root`, `/run`, `/var` replaced with empty tmpfs), no network, memory/file-size limits, realistic canary credentials with output redaction, and Python telemetry (`SECRET_READ`, `DNS_LOOKUP`, `NET_CONNECT`, `FILE_DELETE`, `GIT_REF_MUTATION`).
+
+Docker is an opt-in backend for full-repo / unknown-package detonation and macOS (Colima / Docker Desktop): set `CAVEATIX_SANDBOX_BACKEND=docker`. On Hades it requires sudo to install and an ext4 image file on the 1 TB HDD (`overlay2` cannot run on exFAT). Without either backend, detonation falls back to `restricted-subprocess`.
 
 ## CLI
 
@@ -90,11 +94,15 @@ On first use of an unknown server, the proxy emits a `caveatix/trust_request` JS
 
 `GateEngine(ml_scorer=...)` accepts `callable(ScanRequest) -> (int_delta, Reason | None)`. On an Apple Silicon Mac, a LoRA-tuned `Qwen2.5-Coder-7B` via `mlx-lm` can be wired in as `ml_scorer` without changing the gate, CLI, or proxy. The deterministic rules stay authoritative for hard blocks.
 
+## Current status
+
+Three-phase pipeline implemented and validated: Phase 1 exterior routing + registry metadata + packaging hooks + MCP text scan; Phase 2 conditional `bwrap`/Docker detonation with realistic canaries and telemetry; Phase 3 one-time human trust, schema pinning, session taint, and notification payloads. Five simulated threat/baseline cases live in `~/SUPER_SPACE/hades-lab/test-cases/` with a metrics report in `~/SUPER_SPACE/hades-lab/artifacts/validation-report.json`.
+
 ## Roadmap
 
-- v1 (this): deterministic intent + provenance + bwrap canary detonation, CLI, API, MCP proxy, audit log.
-- v2: semantic code-intent embedding classifier + MCP prompt-injection classifier trained on OpenSSF malicious packages DB, Backstabber's Knife Collection, and public indirect prompt-injection benchmarks.
-- v3: publisher/dependency provenance graph, phone approval webhook, Firecracker microVMs for untrusted dynamic detonation.
+- Optional ML intent scorer (`mlx-lm` on Mac M2), trained on OpenSSF malicious packages DB and Backstabber's Knife Collection.
+- Phone approval transport bridging `notification` payloads over Tailscale to MODO (kept AI-free per `MODO/AGENTS.md`).
+- Two-phase install→import delayed-payload check and copy-on-write project overlay.
 
 ## Tests and validation harness
 
