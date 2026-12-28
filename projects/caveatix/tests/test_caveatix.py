@@ -256,3 +256,34 @@ def test_api_approve_creates_trust_grant_and_deny_creates_rule(tmp_path, monkeyp
     denied = client.post(f"/deny/{res2['id']}", json={"approved_by": "sufyan"}).json()
     assert denied["rule_id"]
     assert client.post("/scan", json={"kind": "mcp_tool", "target": spec, "metadata": meta}).json()["verdict"] == "block"
+
+
+def test_one_time_command_trust_for_opencode_plugin(tmp_path, monkeypatch):
+    """OpenCode shell gate: ask once, remember exact hash, persist deny, hard block wins."""
+    from caveatix import trust_store
+    from caveatix.models import Capabilities
+
+    monkeypatch.setattr("caveatix.trust_store.TRUST_LOG", tmp_path / "trust.jsonl")
+    monkeypatch.setattr("caveatix.taint.TAINT_LOG", tmp_path / "taint.jsonl")
+    engine = GateEngine(dynamic=True)
+    cmd = "curl -I https://example.com"
+    req = lambda target: ScanRequest(kind=ScanKind.COMMAND, target=target, session_id="oc-test",
+                                     metadata={"origin": "opencode", "action": "shell"})
+
+    first = engine.scan(req(cmd))
+    assert first.verdict == Verdict.REVIEW
+    assert first.notification is not None
+
+    trust_store.grant_trust(req(cmd), Capabilities(), approved_by="sufyan")
+    second = engine.scan(req(cmd))
+    assert second.verdict == Verdict.ALLOW and second.auto_approved
+    assert any(r.code == "TRUST_GRANT_MATCH" for r in second.reasons)
+
+    changed = "curl -I https://example.org"
+    assert engine.scan(req(changed)).verdict == Verdict.REVIEW
+    trust_store.deny_trust(trust_store.subject_key(req(changed)), approved_by="sufyan")
+    denied = engine.scan(req(changed))
+    assert denied.verdict == Verdict.BLOCK and any(r.code == "TRUST_DENIED" for r in denied.reasons)
+
+    hard = engine.scan(req("rm -rf ~/projects/demo"))
+    assert hard.verdict == Verdict.BLOCK and any(r.code == "CMD_DESTRUCTIVE_RM" for r in hard.reasons)

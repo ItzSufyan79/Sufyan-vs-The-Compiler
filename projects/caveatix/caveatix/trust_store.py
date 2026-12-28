@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from .models import Capabilities, Reason, ScanRequest, Verdict
+from .models import Capabilities, Reason, ScanKind, ScanRequest, Verdict
 
 TRUST_LOG = Path(os.environ.get("CAVEATIX_TRUST_LOG", "caveatix-trust.jsonl"))
 
@@ -64,11 +64,14 @@ def _read_all() -> list[dict]:
 
 
 def subject_key(req: ScanRequest) -> str:
-    """Stable identity for an MCP server or user-owned toolkit."""
+    """Stable identity for an MCP server, user-owned toolkit, or approved command."""
     meta = req.metadata or {}
     cmd = meta.get("server_command") or meta.get("server_path") or meta.get("subject")
     if cmd:
         return " ".join(str(cmd).split()).strip().lower()
+    if req.kind == ScanKind.COMMAND:
+        # Exact command identity: whitespace-normalized, SHA-256 pinned via canonical_tools().
+        return "cmd:" + " ".join(req.target.split()).strip().lower()
     if req.name:
         return f"name:{req.name.strip().lower()}"
     return "target:" + hashlib.sha256(req.target.encode("utf-8")).hexdigest()[:16]

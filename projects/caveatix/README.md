@@ -96,13 +96,14 @@ On first use of an unknown server, the proxy emits a `caveatix/trust_request` JS
 
 ## Current status
 
-Three-phase pipeline implemented and validated: Phase 1 exterior routing + registry metadata + packaging hooks + MCP text scan; Phase 2 conditional `bwrap`/Docker detonation with realistic canaries and telemetry; Phase 3 one-time human trust, schema pinning, session taint, and notification payloads. Five simulated threat/baseline cases live in `~/SUPER_SPACE/hades-lab/test-cases/` with a metrics report in `~/SUPER_SPACE/hades-lab/artifacts/validation-report.json`.
+Three-phase pipeline implemented and validated: Phase 1 exterior routing + registry metadata + packaging hooks + MCP text scan; Phase 2 conditional `bwrap`/Docker detonation with realistic canaries and telemetry; Phase 3 one-time human trust, schema pinning, session taint, and notification payloads. A native OpenCode V2 plugin (`integrations/opencode/caveatix.js`) hooks `permission.evaluate` so our own coding agent is gated before every shell command, with phone push on REVIEW/BLOCK. Six simulated threat/baseline cases live in `~/SUPER_SPACE/hades-lab/test-cases/` with a metrics report in `~/SUPER_SPACE/hades-lab/artifacts/validation-report.json`.
 
 ## Roadmap
 
 - Optional ML intent scorer (`mlx-lm` on Mac M2), trained on OpenSSF malicious packages DB and Backstabber's Knife Collection.
 - Phone approval transport bridging `notification` payloads over Tailscale to MODO (kept AI-free per `MODO/AGENTS.md`).
 - Two-phase install→import delayed-payload check and copy-on-write project overlay.
+- Shell heredoc / commit-message false-positive reduction: gate executable tokens only, while still inspecting anything passed to `bash -c`, `python -c`, `eval`, etc. (Do not blanket-ignore single quotes — that opens an evasion hole.)
 
 ## Tests and validation harness
 

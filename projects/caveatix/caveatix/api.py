@@ -75,7 +75,7 @@ def approve(verdict_id: str, body: ApprovalRequest) -> dict:
     approval = {"event": "approval", "verdict_id": verdict_id, **body.model_dump()}
     req_data = record.get("request") or {}
     grant = None
-    if body.remember and req_data.get("kind") == "mcp_tool":
+    if body.remember and req_data.get("kind") in {"mcp_tool", "command"}:
         req = ScanRequest(**req_data)
         caps = Capabilities(**(record["result"].get("capabilities") or {}))
         grant = trust_store.grant_trust(req, caps, approved_by=body.approved_by, note=body.note)
@@ -93,7 +93,7 @@ def deny(verdict_id: str, body: ApprovalRequest) -> dict:
         raise HTTPException(status_code=409, detail="only review-verdicts can be denied")
     req_data = record.get("request") or {}
     rule = None
-    if req_data.get("kind") == "mcp_tool":
+    if req_data.get("kind") in {"mcp_tool", "command"}:
         rule = trust_store.deny_trust(
             trust_store.subject_key(ScanRequest(**req_data)),
             approved_by=body.approved_by,

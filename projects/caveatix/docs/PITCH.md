@@ -49,9 +49,9 @@ Every verdict carries: `allow | review | block`, a numeric score, capability fla
 
 ## Proof today (live on Hades)
 
-- 5 simulated real-world cases on the 1 TB HDD workspace: benign dev baseline, user-owned MCP toolkit, malicious credential harvester, slopsquatted `setup.py`, poisoned MCP description + taint chain.
-- **100% detection, 0% false positives**, median **0.36 ms**, p95 **62.68 ms** (only the actual sandbox case).
-- **21 unit/integration tests passing**, 6 development loops committed and pushed.
+- 6 simulated real-world cases on the 1 TB HDD workspace: benign dev baseline, user-owned MCP toolkit, malicious credential harvester, slopsquatted `setup.py`, poisoned MCP description + taint chain, OpenCode V2 shell gate + one-time command trust.
+- **100% detection, 0% false positives**, median **0.68 ms**, p95 **77.66 ms** (only the actual sandbox cases).
+- **23 unit/integration tests passing**, 7 development loops committed and pushed; live OpenCode V2 plugin (`caveatix.gate`) gating our own agent right now.
 
 ## What it deliberately is *not*
 

@@ -20,7 +20,7 @@ from .sandbox import detonate, extract_mount_files
 from .static_intent import scan_command, scan_mcp_tool, scan_source
 from .notification import build_notification, dispatch
 from .taint import evaluate as evaluate_taint
-from .trust_store import resolve_trust
+from .trust_store import latest_record, resolve_trust, subject_key
 
 _PKG_CMD = re.compile(
     r"(?:pip3?|npm|yarn|pnpm|poetry|uv)\s+(?:install|add|i)\s+([^\s;&|]+)",
@@ -197,6 +197,31 @@ class GateEngine:
                 if decision.reason and decision.reason.code == "MCP_SCHEMA_RUGPULL" and not injection:
                     verdict = Verdict.REVIEW  # intentional edit by the human is possible
                 elif verdict == Verdict.ALLOW:
+                    verdict = Verdict.REVIEW
+                layers.append("L3:one_time_approval")
+
+        # Layer 3: one-time human trust for explicitly approved/rejected shell commands.
+        # Unknown commands are NOT injected with TRUST_FIRST_USE: that would turn every
+        # routine allow into a prompt. Only commands with an existing trust record go here;
+        # first-use REVIEWs get their approve/deny commands in the notification payload.
+        elif req.kind == ScanKind.COMMAND and latest_record(subject_key(req)) is not None:
+            decision = resolve_trust(req, caps)
+            if decision.reason is not None:
+                evidence = decision.reason.model_copy(
+                    update={"weight": 100 if decision.verdict == Verdict.BLOCK else 0}
+                )
+                reasons = [evidence] + reasons
+                score = min(100, score + evidence.weight)
+            if decision.verdict == Verdict.BLOCK:
+                verdict = Verdict.BLOCK
+                layers.append("L3:trust_denied")
+            elif decision.verdict == Verdict.ALLOW and decision.auto_approved and verdict != Verdict.BLOCK:
+                # A hash-pinned human grant never overrides a hard block (canary/destructive).
+                verdict = Verdict.ALLOW
+                auto_approved = True
+                layers.append("L3:trust_grant")
+            elif decision.verdict == Verdict.REVIEW:
+                if verdict == Verdict.ALLOW:
                     verdict = Verdict.REVIEW
                 layers.append("L3:one_time_approval")
 

@@ -153,6 +153,28 @@ For MCP calls over HTTP, include `"session_id": "agent-run-42"` and `"metadata":
 
 ---
 
+## 5b. OpenCode V2 plugin (dogfooding our own agent)
+
+The gate is wired directly into **OpenCode V2** via `ctx.permission.hook("evaluate")` — no shell wrapper, no external proxy.
+
+**Installed on Hades:** `~/.config/opencode/plugins/caveatix.js` (symlink to `projects/caveatix/integrations/opencode/caveatix.js`), auto-discovered by OpenCode; verify with `opencode plugin list` → `caveatix.gate`.
+
+What it does on every `shell` command OpenCode's permission scanner produces:
+
+| Caveatix verdict | OpenCode effect | Human sees |
+|---|---|---|
+| `ALLOW` | unchanged (default allow-all stays instant) | nothing |
+| `REVIEW` | forced `ask` + push notification to phone | reason codes + `caveatix trust allow <id>` / `deny <id>` |
+| `BLOCK` | forced `deny` | reason codes, route, layers |
+
+- OpenCode's `sessionID` becomes Caveatix's `session_id` → session taint chains work on real agent sessions.
+- One-time trust works for shell commands too: `caveatix trust allow <verdict_id>` pins SHA-256 of the exact command; the next identical command passes silently (`TRUST_GRANT_MATCH`, `auto_approved=true`). A changed command asks again; `caveatix trust deny <verdict_id>` is persistent; hard blocks can never be overridden by a grant.
+- `/caveatix` slash command pushes gate health + last 5 verdicts to your phone.
+- Env knobs: `CAVEATIX_API` (`http://127.0.0.1:8787`), `CAVEATIX_OPENCODE_TIMEOUT_MS` (2500), `CAVEATIX_OPENCODE_FAIL` (`ask`|`deny`|`allow`, default `ask` — fail-closed if the service is down), `CAVEATIX_OPENCODE_PUSH` (`0` disables phone push), `CAVEATIX_OPENCODE_ACTIONS` (`shell`).
+- On the Mac, install the same file into `~/.config/opencode/plugins/` and point `CAVEATIX_API` at a local Caveatix instance (or over Tailscale to Hades).
+
+---
+
 ## 6. Running the HDD validation suite
 
 Add one test case at a time. Files live in `~/SUPER_SPACE/hades-lab/test-cases/` with a header comment explaining **use case, expected verdict, and safety**. Register it in `tools/validate_harness.py` (`_registry()`), then:
@@ -168,7 +190,7 @@ PYTHONPATH=~/Sufyan-vs-The-Compiler/projects/caveatix \
 cd ~/Sufyan-vs-The-Compiler/projects/caveatix && pytest -q
 ```
 
-Current cases: `TC01` benign dev baseline, `TC02` one-time MCP trust, `TC03` malicious credential harvester, `TC04` slopsquat `setup.py`, `TC05` MCP prompt injection + taint. Current result: **5/5, 100% detection, 0% FP, median 0.36 ms, p95 62.68 ms**.
+Current cases: `TC01` benign dev baseline, `TC02` one-time MCP trust, `TC03` malicious credential harvester, `TC04` slopsquat `setup.py`, `TC05` MCP prompt injection + taint, `TC06` OpenCode shell gate + one-time command trust. Current result: **6/6, 100% detection, 0% FP, median 0.68 ms, p95 77.66 ms**.
 
 ---
 

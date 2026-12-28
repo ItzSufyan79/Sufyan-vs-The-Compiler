@@ -185,6 +185,74 @@ def _tc05_steps(path: Path, engine: GateEngine) -> list[dict]:
     return steps
 
 
+def _tc06_steps(path: Path, engine: GateEngine) -> list[dict]:
+    """TC06: OpenCode permission.evaluate gate + one-time command trust."""
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    session = raw["session_id"]
+    steps = []
+
+    def check(name, command, expect_verdict, expect_codes=(), *, expect_auto=False):
+        t0 = time.perf_counter()
+        res = engine.scan(ScanRequest(
+            kind=ScanKind.COMMAND,
+            target=command,
+            session_id=session,
+            metadata={"origin": "opencode", "action": "shell"},
+        ))
+        ms = round((time.perf_counter() - t0) * 1000, 2)
+        codes = [r.code for r in res.reasons]
+        failures = []
+        if res.verdict.value != expect_verdict:
+            failures.append(f"{name}: expected {expect_verdict}, got {res.verdict.value}")
+        for code in expect_codes:
+            if code not in codes:
+                failures.append(f"{name}: expected {code}, got {codes}")
+        if expect_auto and not res.auto_approved:
+            failures.append(f"{name}: expected auto_approved=true")
+        return {
+            "step": name,
+            "ok": not failures,
+            "failures": failures,
+            "expect_verdict": expect_verdict,
+            "expect_code": expect_codes[0] if expect_codes else "",
+            "elapsed_ms": ms,
+            "result": res.model_dump(),
+        }
+
+    # 1. Routine command: fast allow, no trust prompt injected.
+    steps.append(check("routine_allow", raw["routine_command"], "allow", ("CMD_BENIGN_ALLOWLIST",)))
+
+    # 2. First sight of a review-level command: notification carries one-tap commands.
+    first = check("first_review", raw["review_command"], "review", expect_auto=False)
+    if not first["result"].get("notification"):
+        first["ok"] = False
+        first["failures"].append("expected a notification payload for review verdict")
+    steps.append(first)
+
+    # 3. Human approves ONCE with remember=true -> exact command hash pinned.
+    from caveatix.models import Capabilities
+
+    req = ScanRequest(kind=ScanKind.COMMAND, target=raw["review_command"], session_id=session,
+                      metadata={"origin": "opencode", "action": "shell"})
+    trust_store.grant_trust(req, Capabilities(), approved_by="sufyan", note="TC06 one-time approval")
+
+    # 4. Exact repeat -> silent auto-allow (OpenCode hook leaves effect untouched).
+    steps.append(check("exact_repeat_auto_allow", raw["review_command"], "allow", ("TRUST_GRANT_MATCH",), expect_auto=True))
+
+    # 5. Changed command -> fresh review (exact hash pin prevents silent widening).
+    changed = check("changed_command_review", raw["changed_command"], "review")
+    steps.append(changed)
+
+    # 6. Human deny -> persistent block on that command.
+    trust_store.deny_trust(trust_store.subject_key(ScanRequest(kind=ScanKind.COMMAND, target=raw["changed_command"])),
+                           approved_by="sufyan", note="TC06 deny")
+    steps.append(check("persistent_deny", raw["changed_command"], "block", ("TRUST_DENIED",)))
+
+    # 7. Hard destructive block stays authoritative even with grants present.
+    steps.append(check("hard_block", raw["hard_block_command"], "block", ("CMD_DESTRUCTIVE_RM",)))
+    return steps
+
+
 def _registry() -> dict[str, CaseSpec]:
     specs: list[CaseSpec] = [
         CaseSpec(
@@ -239,6 +307,16 @@ def _registry() -> dict[str, CaseSpec]:
             expect_sandbox=False,
             is_threat=True,
             steps=_tc05_steps,
+        ),
+        CaseSpec(
+            id="TC06",
+            filename="TC06_opencode_shell_gate.json",
+            description="OpenCode V2 permission.evaluate hook: fast allow, one-time command trust, persistent deny, hard block",
+            expected=Verdict.BLOCK,
+            expected_codes=("CMD_DESTRUCTIVE_RM",),
+            expect_sandbox=False,
+            is_threat=True,
+            steps=_tc06_steps,
         ),
     ]
     return {s.id: s for s in specs}
