@@ -7,7 +7,7 @@ import json
 import sys
 from pathlib import Path
 
-from .engine import GateEngine, scan_file
+from .engine import GateEngine
 from .models import Capabilities, ScanKind, ScanRequest, Verdict
 
 _EXIT = {Verdict.ALLOW: 0, Verdict.REVIEW: 2, Verdict.BLOCK: 3}
@@ -28,6 +28,9 @@ def _print(result, as_json: bool) -> None:
         print(f"  +{r.weight:<3} {r.code}: {r.detail}")
     if result.mitre:
         print(f"  MITRE: {', '.join(result.mitre)}")
+    if result.notification:
+        n = result.notification
+        print(f"  NOTIFY ({n['verdict_id']}): {n['approve']}  |  {n['deny']}")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -38,14 +41,17 @@ def main(argv: list[str] | None = None) -> int:
     check.add_argument("command_text")
     check.add_argument("--no-dynamic", action="store_true", help="Static + provenance only")
     check.add_argument("--timeout", type=float, default=8.0)
+    check.add_argument("--session", help="Session id for source-to-sink taint tracking")
     check.add_argument("--json", action="store_true")
 
     scan = sub.add_parser("scan", help="Gate a source file or package manifest")
     scan.add_argument("path")
+    scan.add_argument("--session", help="Session id for source-to-sink taint tracking")
     scan.add_argument("--json", action="store_true")
 
     mcp = sub.add_parser("mcp-spec", help="Gate an MCP tool specification (JSON or text)")
     mcp.add_argument("path")
+    mcp.add_argument("--session", help="Session id for source-to-sink taint tracking")
     mcp.add_argument("--json", action="store_true")
 
     trust = sub.add_parser("trust", help="Manage one-time human trust grants and deny rules")
@@ -104,13 +110,15 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "check":
         engine = GateEngine(dynamic=not args.no_dynamic, sandbox_timeout=args.timeout)
-        result = engine.scan(ScanRequest(kind=ScanKind.COMMAND, target=args.command_text))
+        result = engine.scan(ScanRequest(kind=ScanKind.COMMAND, target=args.command_text, session_id=args.session))
     elif args.command == "scan":
         p = Path(args.path)
         if not p.is_file():
             print(f"file not found: {p}", file=sys.stderr)
             return 1
-        result = scan_file(p)
+        result = GateEngine().scan(ScanRequest(
+            kind=ScanKind.SOURCE, target=p.read_text(errors="replace"), name=p.name, session_id=args.session
+        ))
     elif args.command == "mcp-spec":
         p = Path(args.path)
         if not p.is_file():
@@ -121,6 +129,7 @@ def main(argv: list[str] | None = None) -> int:
             kind=ScanKind.MCP_TOOL,
             target=p.read_text(errors="replace"),
             name=p.name,
+            session_id=args.session,
             metadata={"server_command": str(p)},
         ))
     elif args.command == "serve":
