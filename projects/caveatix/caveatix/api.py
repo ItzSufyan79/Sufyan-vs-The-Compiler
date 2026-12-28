@@ -11,7 +11,8 @@ from pydantic import BaseModel
 
 from . import __version__
 from .engine import GateEngine
-from .models import ScanKind, ScanRequest, ScanResult
+from .models import Capabilities, ScanKind, ScanRequest, ScanResult
+from . import trust_store
 
 DEFAULT_AUDIT = Path(os.environ.get("CAVEATIX_AUDIT_LOG", "caveatix-audit.jsonl"))
 
@@ -22,6 +23,7 @@ engine = GateEngine(dynamic=os.environ.get("CAVEATIX_DYNAMIC", "1") != "0")
 class ApprovalRequest(BaseModel):
     approved_by: str
     note: str = ""
+    remember: bool = True  # One-time human approval becomes a scoped trust grant.
 
 
 def _append_audit(record: dict) -> None:
@@ -71,8 +73,56 @@ def approve(verdict_id: str, body: ApprovalRequest) -> dict:
     if record["result"]["verdict"] != "review":
         raise HTTPException(status_code=409, detail="only review-verdicts can be approved")
     approval = {"event": "approval", "verdict_id": verdict_id, **body.model_dump()}
+    req_data = record.get("request") or {}
+    grant = None
+    if body.remember and req_data.get("kind") == "mcp_tool":
+        req = ScanRequest(**req_data)
+        caps = Capabilities(**(record["result"].get("capabilities") or {}))
+        grant = trust_store.grant_trust(req, caps, approved_by=body.approved_by, note=body.note)
+        approval["trust_grant_id"] = grant["id"]
+        approval["subject"] = grant["subject"]
     _append_audit(approval)
     return {"status": "approved", **approval}
+
+
+@app.post("/deny/{verdict_id}")
+def deny(verdict_id: str, body: ApprovalRequest) -> dict:
+    """Human says 'never allow this toolkit/action' -> persistent deny rule."""
+    record = get_verdict(verdict_id)
+    if record["result"]["verdict"] != "review":
+        raise HTTPException(status_code=409, detail="only review-verdicts can be denied")
+    req_data = record.get("request") or {}
+    rule = None
+    if req_data.get("kind") == "mcp_tool":
+        rule = trust_store.deny_trust(
+            trust_store.subject_key(ScanRequest(**req_data)),
+            approved_by=body.approved_by,
+            note=body.note,
+        )
+    denial = {"event": "denial", "verdict_id": verdict_id, "remember": body.remember,
+              "approved_by": body.approved_by, "note": body.note, "rule_id": rule["id"] if rule else None}
+    _append_audit(denial)
+    return {"status": "denied", **denial}
+
+
+@app.get("/trust")
+def list_trust() -> list[dict]:
+    return trust_store.list_grants()
+
+
+@app.post("/trust/revoke")
+def revoke_trust(body: dict) -> dict:
+    grant_id = body.get("grant_id")
+    subject = body.get("subject")
+    revoked = None
+    if grant_id:
+        revoked = trust_store.revoke_trust(grant_id, approved_by=body.get("approved_by", "human"))
+    elif subject:
+        revoked = trust_store.revoke_subject(subject, approved_by=body.get("approved_by", "human"))
+    else:
+        raise HTTPException(status_code=400, detail="grant_id or subject required")
+    _append_audit({"event": "trust_revoke", "record": revoked})
+    return {"status": "revoked", "record": revoked}
 
 
 @app.get("/kinds")

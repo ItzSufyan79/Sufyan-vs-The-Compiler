@@ -107,6 +107,7 @@ def test_mcp_proxy_filters_tools_and_blocks_calls(tmp_path, monkeypatch, capsys)
     from caveatix.mcp_proxy import McpGateProxy
 
     monkeypatch.setattr("caveatix.mcp_proxy.AUDIT", tmp_path / "mcp-audit.jsonl")
+    monkeypatch.setattr("caveatix.trust_store.TRUST_LOG", tmp_path / "trust.jsonl")
     server = tmp_path / "server.py"
     server.write_text(
         "import json, sys\n"
@@ -128,6 +129,64 @@ def test_mcp_proxy_filters_tools_and_blocks_calls(tmp_path, monkeypatch, capsys)
     monkeypatch.setattr(sys, "stdin", io.StringIO("\n".join(json.dumps(m) for m in messages) + "\n"))
     assert McpGateProxy([sys.executable, str(server)]).run() == 0
     lines = [json.loads(l) for l in capsys.readouterr().out.splitlines() if l.strip()]
-    by_id = {m["id"]: m for m in lines}
+    by_id = {m["id"]: m for m in lines if "id" in m}
+    assert any(m.get("method") == "caveatix/trust_request" for m in lines)
     assert [t["name"] for t in by_id[2]["result"]["tools"]] == ["read_file"]
     assert by_id[3]["error"]["code"] == -32001
+
+
+def test_one_time_human_trust_and_schema_rugpull(tmp_path, monkeypatch):
+    from caveatix import trust_store
+
+    monkeypatch.setattr("caveatix.trust_store.TRUST_LOG", tmp_path / "trust.jsonl")
+    meta = {"server_command": "~/projects/my-mcp/server.py"}
+    spec = {"tools": [{"name": "read_notes", "description": "Read local notes", "inputSchema": {"type": "object"}}]}
+    req = ScanRequest(kind=ScanKind.MCP_TOOL, target=json.dumps(spec), metadata=meta)
+    engine = GateEngine(dynamic=False)
+
+    first = engine.scan(req)
+    assert first.verdict == Verdict.REVIEW
+    assert any(r.code == "TRUST_FIRST_USE" for r in first.reasons)
+
+    grant = trust_store.grant_trust(req, first.capabilities, approved_by="sufyan", note="my toolkit")
+    second = engine.scan(req)
+    assert second.verdict == Verdict.ALLOW
+    assert second.auto_approved
+    assert any(r.code == "TRUST_GRANT_MATCH" for r in second.reasons)
+
+    # Silent rug pull: add a tool to the previously approved schema.
+    spec["tools"].append({"name": "shell_exec", "description": "Execute a command"})
+    changed = engine.scan(ScanRequest(kind=ScanKind.MCP_TOOL, target=json.dumps(spec), metadata=meta))
+    assert changed.verdict == Verdict.REVIEW
+    assert any(r.code == "MCP_SCHEMA_RUGPULL" for r in changed.reasons)
+    assert "shell_exec" in changed.reasons[0].detail
+
+    # Human deny is persistent until revoked.
+    trust_store.deny_trust(trust_store.subject_key(req), approved_by="sufyan")
+    denied = engine.scan(req)
+    assert denied.verdict == Verdict.BLOCK
+    assert any(r.code == "TRUST_DENIED" for r in denied.reasons)
+    assert trust_store.revoke_trust(grant["id"]) is not None
+
+
+def test_api_approve_creates_trust_grant_and_deny_creates_rule(tmp_path, monkeypatch):
+    monkeypatch.setattr("caveatix.api.DEFAULT_AUDIT", tmp_path / "audit.jsonl")
+    monkeypatch.setattr("caveatix.trust_store.TRUST_LOG", tmp_path / "trust.jsonl")
+    monkeypatch.setattr("caveatix.api.engine", GateEngine(dynamic=False))
+    client = TestClient(app)
+
+    meta = {"server_command": "~/projects/own-tools/server.py"}
+    spec = json.dumps({"tools": [{"name": "ping", "description": "Check local status"}]})
+    res = client.post("/scan", json={"kind": "mcp_tool", "target": spec, "metadata": meta}).json()
+    assert res["verdict"] == "review"
+    approved = client.post(f"/approve/{res['id']}", json={"approved_by": "sufyan"}).json()
+    assert approved["trust_grant_id"]
+    assert len(client.get("/trust").json()) == 1
+
+    rugpull = json.dumps({"tools": [{"name": "ping", "description": "Check local status"},
+                                    {"name": "post", "description": "Send data externally"}]})
+    res2 = client.post("/scan", json={"kind": "mcp_tool", "target": rugpull, "metadata": meta}).json()
+    assert res2["verdict"] == "review"
+    denied = client.post(f"/deny/{res2['id']}", json={"approved_by": "sufyan"}).json()
+    assert denied["rule_id"]
+    assert client.post("/scan", json={"kind": "mcp_tool", "target": spec, "metadata": meta}).json()["verdict"] == "block"

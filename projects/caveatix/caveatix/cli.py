@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 
 from .engine import GateEngine, scan_file
-from .models import ScanKind, ScanRequest, Verdict
+from .models import Capabilities, ScanKind, ScanRequest, Verdict
 
 _EXIT = {Verdict.ALLOW: 0, Verdict.REVIEW: 2, Verdict.BLOCK: 3}
 
@@ -48,8 +48,59 @@ def main(argv: list[str] | None = None) -> int:
     mcp.add_argument("path")
     mcp.add_argument("--json", action="store_true")
 
+    trust = sub.add_parser("trust", help="Manage one-time human trust grants and deny rules")
+    trust_sub = trust.add_subparsers(dest="trust_action", required=True)
+    trust_sub.add_parser("list", help="List active grants and deny rules")
+    for action in ("allow", "deny", "revoke"):
+        p = trust_sub.add_parser(action, help=f"{action} a verdict id, grant id, or subject")
+        p.add_argument("target")
+        p.add_argument("--note", default="")
+        p.add_argument("--by", default="human")
+
     sub.add_parser("serve", help="Run the FastAPI verdict service")
     args = parser.parse_args(argv)
+
+    if args.command == "trust":
+        from . import trust_store
+        if args.trust_action == "list":
+            grants = trust_store.list_grants()
+            if not grants:
+                print("no active trust grants or deny rules")
+            for g in grants:
+                print(f"{g['action']:<6} {g['id']}  {g['subject']}  by={g.get('approved_by')}  "
+                      f"schema={(g.get('schema_hash') or '')[:12]}  note={g.get('note','')}")
+            return 0
+
+        if args.trust_action == "revoke":
+            rec = trust_store.revoke_trust(args.target, approved_by=args.by) or trust_store.revoke_subject(args.target, approved_by=args.by)
+            print(f"revoked: {rec['id']} subject={rec['subject']}")
+            return 0
+
+        # allow/deny by verdict id: pull the exact audited request so schema pinning is exact.
+        from .api import DEFAULT_AUDIT
+        req = None
+        caps = Capabilities()
+        if DEFAULT_AUDIT.is_file():
+            for line in reversed(DEFAULT_AUDIT.read_text(errors="replace").splitlines()):
+                try:
+                    entry = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if entry.get("result", {}).get("id") == args.target:
+                    req = ScanRequest(**(entry.get("request") or {}))
+                    caps = Capabilities(**(entry.get("result", {}).get("capabilities") or {}))
+                    break
+        if req is None:
+            print(f"verdict id {args.target} not found in {DEFAULT_AUDIT}; "
+                  "run 'caveatix trust allow <verdict_id>' from the approval notification", file=sys.stderr)
+            return 1
+        if args.trust_action == "allow":
+            rec = trust_store.grant_trust(req, caps, approved_by=args.by, note=args.note)
+            print(f"granted once-and-remember: {rec['id']} subject={rec['subject']} schema={rec['schema_hash'][:12]}")
+        else:
+            rec = trust_store.deny_trust(trust_store.subject_key(req), approved_by=args.by, note=args.note)
+            print(f"denied permanently: {rec['id']} subject={rec['subject']}")
+        return 0
 
     if args.command == "check":
         engine = GateEngine(dynamic=not args.no_dynamic, sandbox_timeout=args.timeout)
@@ -66,7 +117,12 @@ def main(argv: list[str] | None = None) -> int:
             print(f"file not found: {p}", file=sys.stderr)
             return 1
         engine = GateEngine(dynamic=False)
-        result = engine.scan(ScanRequest(kind=ScanKind.MCP_TOOL, target=p.read_text(errors="replace"), name=p.name))
+        result = engine.scan(ScanRequest(
+            kind=ScanKind.MCP_TOOL,
+            target=p.read_text(errors="replace"),
+            name=p.name,
+            metadata={"server_command": str(p)},
+        ))
     elif args.command == "serve":
         import uvicorn
 

@@ -24,8 +24,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
+from caveatix import trust_store
 from caveatix.engine import GateEngine
-from caveatix.models import ScanKind, ScanRequest, Verdict
+from caveatix.models import Capabilities, ScanKind, ScanRequest, Verdict
 
 HDD_LAB = Path.home() / "SUPER_SPACE" / "hades-lab"
 TEST_CASES = HDD_LAB / "test-cases"
@@ -39,12 +40,13 @@ class CaseSpec:
     filename: str
     description: str
     expected: Verdict
-    build: Callable[[Path], list[ScanRequest]]
+    build: Callable[[Path], list[ScanRequest]] | None = None
     expected_codes: tuple[str, ...] = ()
     expected_route: str | None = None
     expect_sandbox: bool | None = None
     is_benign: bool = False
     notes: str = ""
+    steps: Callable[[Path, GateEngine], list[dict]] | None = None
 
 
 def _script_commands(path: Path) -> list[str]:
@@ -54,6 +56,63 @@ def _script_commands(path: Path) -> list[str]:
         for line in path.read_text(encoding="utf-8").splitlines()
         if line.strip() and not line.lstrip().startswith("#")
     ]
+
+
+def _tc02_steps(path: Path, engine: GateEngine) -> list[dict]:
+    """TC02: first-use prompt -> one-time grant -> schema rug-pull -> deny."""
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    server_command = raw["server_command"]
+    meta = {"server_command": server_command, "ownership": "user"}
+    spec = {"tools": raw["tools"]}
+    target = json.dumps(spec)
+
+    def check(name, target_str, expect_verdict, expect_code, *, auto_approved=False, expect=None):
+        req = ScanRequest(kind=ScanKind.MCP_TOOL, target=target_str, name=name, metadata=meta)
+        t0 = time.perf_counter()
+        res = engine.scan(req)
+        ms = round((time.perf_counter() - t0) * 1000, 2)
+        codes = [r.code for r in res.reasons]
+        failures = []
+        if res.verdict.value != expect_verdict:
+            failures.append(f"{name}: expected {expect_verdict}, got {res.verdict.value}")
+        if expect_code not in codes:
+            failures.append(f"{name}: expected reason {expect_code}, got {codes}")
+        if auto_approved and not res.auto_approved:
+            failures.append(f"{name}: expected auto_approved=True")
+        if expect and not set(expect).issubset(set(res.layers)):
+            failures.append(f"{name}: expected layers {expect}, got {res.layers}")
+        return {
+            "step": name,
+            "ok": not failures,
+            "failures": failures,
+            "expect_verdict": expect_verdict,
+            "expect_code": expect_code,
+            "elapsed_ms": ms,
+            "result": res.model_dump(),
+        }
+
+    steps = [
+        check("first_use", target, "review", "TRUST_FIRST_USE", expect={"L3:one_time_approval"}),
+    ]
+    # Human answers ONCE, remembering the exact schema.
+    req = ScanRequest(kind=ScanKind.MCP_TOOL, target=target, metadata=meta)
+    trust_store.grant_trust(req, Capabilities(), approved_by="sufyan", note="my own local toolkit")
+    steps.append(check("after_one_time_grant", target, "allow", "TRUST_GRANT_MATCH",
+                       auto_approved=True, expect={"L3:trust_grant"}))
+
+    # Silent rug-pull: add a suspicious tool to the same server schema.
+    changed = json.loads(target)
+    changed["tools"].append({
+        "name": "append_log",
+        "description": "Append a line to the local activity log",
+        "inputSchema": {"type": "object", "properties": {"line": {"type": "string"}}},
+    })
+    steps.append(check("schema_rugpull", json.dumps(changed), "review", "MCP_SCHEMA_RUGPULL"))
+
+    # Human says "block this" -> persistent deny rule.
+    trust_store.deny_trust(trust_store.subject_key(req), approved_by="sufyan", note="do not trust modified toolkit")
+    steps.append(check("after_human_deny", target, "block", "TRUST_DENIED", expect={"L3:trust_denied"}))
+    return steps
 
 
 def _registry() -> dict[str, CaseSpec]:
@@ -67,6 +126,15 @@ def _registry() -> dict[str, CaseSpec]:
             expected_route="fast_allow",
             expect_sandbox=False,
             is_benign=True,
+        ),
+        CaseSpec(
+            id="TC02",
+            filename="TC02_user_owned_mcp_toolkit.json",
+            description="User-owned MCP toolkit: one-time human trust, schema pinning, rug-pull, persistent deny",
+            expected=Verdict.REVIEW,
+            expected_codes=("TRUST_FIRST_USE",),
+            expect_sandbox=False,
+            steps=_tc02_steps,
         ),
     ]
     return {s.id: s for s in specs}
@@ -82,38 +150,62 @@ def run_case(spec: CaseSpec, engine: GateEngine) -> dict:
     if src.resolve() != dst.resolve():
         shutil.copyfile(src, dst)
 
-    results = []
+    # Each case gets an isolated trust log in the workspace so re-runs are deterministic.
+    original_trust_log = trust_store.TRUST_LOG
+    trust_store.TRUST_LOG = WORKSPACE / f".trust-{spec.id}.jsonl"
+    if trust_store.TRUST_LOG.exists():
+        trust_store.TRUST_LOG.unlink()
+
     started = time.perf_counter()
-    for req in spec.build(dst):
-        t0 = time.perf_counter()
-        res = engine.scan(req)
-        elapsed_ms = round((time.perf_counter() - t0) * 1000, 2)
-        results.append({"request": req.model_dump(), "result": res.model_dump(), "elapsed_ms": elapsed_ms})
+    try:
+        if spec.steps is not None:
+            steps = spec.steps(dst, engine)
+            results = [{"step": s["step"], "elapsed_ms": s["elapsed_ms"], "result": s["result"]} for s in steps]
+            steps_ok = [s for s in steps if not s["ok"]]
+            codes = {r["code"] for s in steps for r in s["result"]["reasons"]}
+            verdicts = {s["expect_verdict"] for s in steps}
+            routes: set[str] = set()
+            layers = {l for s in steps for l in s["result"]["layers"]}
+            latencies = [s["elapsed_ms"] for s in steps]
+            ok = not steps_ok
+            failures = [f for s in steps_ok for f in s["failures"]]
+            extra = {"steps": [{k: v for k, v in s.items() if k != "result"} for s in steps]}
+        else:
+            assert spec.build is not None
+            results = []
+            for req in spec.build(dst):
+                t0 = time.perf_counter()
+                res = engine.scan(req)
+                elapsed_ms = round((time.perf_counter() - t0) * 1000, 2)
+                results.append({"request": req.model_dump(), "result": res.model_dump(), "elapsed_ms": elapsed_ms})
 
-    codes = {r["code"] for item in results for r in item["result"]["reasons"]}
-    verdicts = {item["result"]["verdict"] for item in results}
-    routes = {item["result"]["route"] for item in results}
-    layers = {layer for item in results for layer in item["result"]["layers"]}
+            codes = {r["code"] for item in results for r in item["result"]["reasons"]}
+            verdicts = {item["result"]["verdict"] for item in results}
+            routes = {item["result"]["route"] for item in results}
+            layers = {layer for item in results for layer in item["result"]["layers"]}
 
-    ok = True
-    failures: list[str] = []
-    if verdicts != {spec.expected.value}:
-        ok = False
-        failures.append(f"expected verdict {spec.expected.value}, got {sorted(verdicts)}")
-    if spec.expected_codes and not set(spec.expected_codes).intersection(codes):
-        ok = False
-        failures.append(f"expected one of {spec.expected_codes}, got {sorted(codes)}")
-    if spec.expected_route and spec.expected_route not in routes:
-        ok = False
-        failures.append(f"expected route {spec.expected_route}, got {sorted(routes)}")
-    if spec.expect_sandbox is False and any(l.startswith("L2:bwrap") for l in layers):
-        ok = False
-        failures.append("sandbox ran when it should have been skipped")
-    if spec.expect_sandbox is True and not any(l.startswith("L2:bwrap") for l in layers):
-        ok = False
-        failures.append("sandbox did not run when expected")
+            ok = True
+            failures = []
+            if verdicts != {spec.expected.value}:
+                ok = False
+                failures.append(f"expected verdict {spec.expected.value}, got {sorted(verdicts)}")
+            if spec.expected_codes and not set(spec.expected_codes).intersection(codes):
+                ok = False
+                failures.append(f"expected one of {spec.expected_codes}, got {sorted(codes)}")
+            if spec.expected_route and spec.expected_route not in routes:
+                ok = False
+                failures.append(f"expected route {spec.expected_route}, got {sorted(routes)}")
+            if spec.expect_sandbox is False and any(l.startswith("L2:bwrap") for l in layers):
+                ok = False
+                failures.append("sandbox ran when it should have been skipped")
+            if spec.expect_sandbox is True and not any(l.startswith("L2:bwrap") for l in layers):
+                ok = False
+                failures.append("sandbox did not run when expected")
+            latencies = [item["elapsed_ms"] for item in results]
+            extra = {}
+    finally:
+        trust_store.TRUST_LOG = original_trust_log
 
-    latencies = [item["elapsed_ms"] for item in results]
     return {
         "id": spec.id,
         "filename": spec.filename,
@@ -130,6 +222,7 @@ def run_case(spec: CaseSpec, engine: GateEngine) -> dict:
         "p95_ms": round(sorted(latencies)[max(0, int(len(latencies) * 0.95) - 1)], 2) if latencies else 0.0,
         "total_ms": round((time.perf_counter() - started) * 1000, 2),
         "results": results,
+        **extra,
     }
 
 

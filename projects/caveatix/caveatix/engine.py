@@ -17,6 +17,7 @@ from .provenance import check_packages
 from .routing import Route, route_request
 from .sandbox import detonate
 from .static_intent import scan_command, scan_mcp_tool, scan_source
+from .trust_store import resolve_trust
 
 _PKG_CMD = re.compile(
     r"(?:pip3?|npm|yarn|pnpm|poetry|uv)\s+(?:install|add|i)\s+([^\s;&|]+)",
@@ -149,6 +150,29 @@ class GateEngine:
 
         score, caps, reasons, mitre = _combine(blocks)
         verdict = verdict_for_score(score, force_block=any(r.code == "DYN_CANARY_LEAK" for r in reasons))
+        auto_approved = False
+
+        # Layer 3: one-time human trust for user-owned MCP toolkits / frameworks.
+        if req.kind == ScanKind.MCP_TOOL:
+            decision = resolve_trust(req, caps)
+            if decision.reason is not None:
+                reasons = [decision.reason] + reasons
+                score = min(100, score + decision.reason.weight)
+            if decision.verdict == Verdict.ALLOW and decision.auto_approved:
+                verdict = Verdict.ALLOW
+                auto_approved = True
+                layers.append("L3:trust_grant")
+            elif decision.verdict == Verdict.BLOCK:
+                verdict = Verdict.BLOCK
+                layers.append("L3:trust_denied")
+            elif decision.verdict == Verdict.REVIEW:
+                injection = any(r.code in {"MCP_PROMPT_INJECTION", "MCP_HIDDEN_COMMENT", "MCP_CONTROL_CHAR"} for r in reasons)
+                if decision.reason and decision.reason.code == "MCP_SCHEMA_RUGPULL" and not injection:
+                    verdict = Verdict.REVIEW  # intentional edit by the human is possible
+                elif verdict == Verdict.ALLOW:
+                    verdict = Verdict.REVIEW
+                layers.append("L3:one_time_approval")
+
         recommended = {
             Verdict.ALLOW: "allow execution",
             Verdict.REVIEW: "require human approval before execution",
@@ -167,6 +191,7 @@ class GateEngine:
             recommended_action=recommended,
             route=route,
             layers=layers,
+            auto_approved=auto_approved,
             duration_ms=round((time.monotonic() - started) * 1000, 2),
         )
 

@@ -1,11 +1,12 @@
-"""MCP stdio proxy that gates tool descriptions and tool calls before forwarding.
+"""MCP stdio proxy: exterior description check + one-time human trust.
 
 Usage:
-    python -m caveatix.mcp_proxy -- npx -y @some/mcp-server
+    python -m caveatix.mcp_proxy -- python -m my_mcp_server
 
 Client <-> Caveatix <-> MCP server over newline-delimited JSON-RPC.
-Blocked tools are removed from tools/list; blocked tool calls receive a
-JSON-RPC error and never reach the server.
+Unknown user-owned toolkits trigger ONE trust request (JSON-RPC notification
+`caveatix/trust_request`); after human approval the exact schema is pinned and
+future calls pass automatically. Any schema change triggers a fresh request.
 """
 
 from __future__ import annotations
@@ -19,7 +20,8 @@ import threading
 from pathlib import Path
 
 from .engine import GateEngine
-from .models import ScanKind, ScanRequest
+from .models import ScanKind, ScanRequest, Verdict
+from . import trust_store
 
 AUDIT = Path(os.environ.get("CAVEATIX_AUDIT_LOG", "caveatix-audit.jsonl"))
 
@@ -41,6 +43,13 @@ class McpGateProxy:
         self.allow_review = allow_review
         self._stdout_lock = threading.Lock()
         self._stop = threading.Event()
+        self._tools_spec: str | None = None
+        self._meta = {
+            "server_command": " ".join(server_argv),
+            "ownership": "user" if trust_store.is_user_owned(
+                ScanRequest(kind=ScanKind.MCP_TOOL, target="{}", metadata={"server_command": " ".join(server_argv)})
+            ) else "third_party",
+        }
 
     def _emit(self, line: str) -> None:
         if not line.endswith("\n"):
@@ -49,10 +58,14 @@ class McpGateProxy:
             sys.stdout.write(line)
             sys.stdout.flush()
 
-    def _scan(self, kind: ScanKind, target: str, name: str | None = None):
-        result = self.engine.scan(ScanRequest(kind=kind, target=target, name=name))
-        _audit({"event": "mcp_gate", "kind": kind.value, "name": name, "result": result.model_dump()})
-        return result
+    def _notify(self, method: str, params: dict) -> None:
+        self._emit(json.dumps({"jsonrpc": "2.0", "method": method, "params": params}, separators=(",", ":")))
+
+    def _scan(self, kind: ScanKind, target: str, name: str | None = None, extra_meta: dict | None = None):
+        req = ScanRequest(kind=kind, target=target, name=name, metadata={**self._meta, **(extra_meta or {})})
+        result = self.engine.scan(req)
+        _audit({"event": "mcp_gate", "kind": kind.value, "name": name, "request": req.model_dump(), "result": result.model_dump()})
+        return req, result
 
     def _child_reader(self, child) -> None:
         assert child.stdout is not None
@@ -69,17 +82,37 @@ class McpGateProxy:
                     tools = msg["result"]["tools"]
 
                 if tools:
+                    self._tools_spec = json.dumps(msg, separators=(",", ":"))
                     kept = []
                     dropped = []
                     for tool in tools:
                         if not isinstance(tool, dict):
                             kept.append(tool)
                             continue
-                        res = self._scan(ScanKind.MCP_TOOL, _tool_text(tool), str(tool.get("name", "")))
-                        if res.verdict.value == "block":
+                        _, res = self._scan(ScanKind.MCP_TOOL, _tool_text(tool), str(tool.get("name", "")))
+                        risk_reasons = [
+                            r for r in res.reasons
+                            if r.weight > 0 and not (r.code.startswith("TRUST_") or r.code == "MCP_SCHEMA_RUGPULL")
+                        ]
+                        if res.verdict.value == "block" and risk_reasons:
                             dropped.append(tool.get("name"))
                         else:
                             kept.append(tool)
+                    # One-time trust request / schema rug-pull notification (non-blocking).
+                    _, spec_res = self._scan(ScanKind.MCP_TOOL, self._tools_spec, "tools/list")
+                    for reason in spec_res.reasons:
+                        if reason.code in {"TRUST_FIRST_USE", "MCP_SCHEMA_RUGPULL", "TRUST_REVOKED", "TRUST_DENIED"}:
+                            self._notify("caveatix/trust_request", {
+                                "verdict_id": spec_res.id,
+                                "code": reason.code,
+                                "subject": trust_store.subject_key(
+                                    ScanRequest(kind=ScanKind.MCP_TOOL, target=self._tools_spec, metadata=self._meta)
+                                ),
+                                "detail": reason.detail,
+                                "approve": f"caveatix trust allow {spec_res.id}",
+                                "deny": f"caveatix trust deny {spec_res.id}",
+                            })
+
                     if dropped:
                         msg["result"]["tools"] = kept
                         _audit({"event": "mcp_tools_filtered", "dropped": dropped})
@@ -89,6 +122,20 @@ class McpGateProxy:
                 self._emit(line)
         finally:
             self._stop.set()
+
+    def _gate_call(self, msg: dict):
+        """Combine trust/schema verdict with argument-risk verdict."""
+        params = msg.get("params") or {}
+        tool_name = str(params.get("name", ""))
+        arguments = params.get("arguments") or {}
+        call_json = json.dumps({"name": tool_name, "arguments": arguments}, ensure_ascii=False)
+        spec_target = self._tools_spec or call_json
+        _, spec_res = self._scan(ScanKind.MCP_TOOL, spec_target, tool_name)
+        _, arg_res = self._scan(ScanKind.MCP_TOOL, call_json, tool_name, extra_meta={"tool_call": True})
+        severity = {Verdict.ALLOW: 0, Verdict.REVIEW: 1, Verdict.BLOCK: 2}
+        verdict = spec_res.verdict if severity[spec_res.verdict] >= severity[arg_res.verdict] else arg_res.verdict
+        auto_approved = spec_res.auto_approved and verdict == Verdict.ALLOW
+        return verdict, spec_res, arg_res, auto_approved
 
     def run(self) -> int:
         child = subprocess.Popen(
@@ -110,21 +157,20 @@ class McpGateProxy:
                     continue
 
                 if isinstance(msg, dict) and msg.get("method") == "tools/call" and "id" in msg:
-                    params = msg.get("params") or {}
-                    tool_name = str(params.get("name", ""))
-                    arguments = params.get("arguments") or {}
-                    target = json.dumps({"name": tool_name, "arguments": arguments}, ensure_ascii=False)
-                    res = self._scan(ScanKind.MCP_TOOL, target, tool_name)
-                    if res.verdict.value == "block" or (res.verdict.value == "review" and not self.allow_review):
-                        code = -32000 if res.verdict.value == "block" else -32001
+                    verdict, spec_res, arg_res, auto_approved = self._gate_call(msg)
+                    if verdict == Verdict.BLOCK or (verdict == Verdict.REVIEW and not self.allow_review):
+                        code = -32000 if verdict == Verdict.BLOCK else -32001
+                        reasons = [r.model_dump() for r in spec_res.reasons + arg_res.reasons]
+                        trust_reason = next((r for r in spec_res.reasons if r.code.startswith("TRUST_") or r.code == "MCP_SCHEMA_RUGPULL"), None)
+                        message = f"Caveatix {verdict.value}: {spec_res.recommended_action}"
+                        if trust_reason and verdict == Verdict.REVIEW:
+                            message += " (one-time human approval required: caveatix trust allow " + spec_res.id + ")"
                         err = {
                             "jsonrpc": "2.0",
                             "id": msg["id"],
-                            "error": {
-                                "code": code,
-                                "message": f"Caveatix {res.verdict.value}: {res.recommended_action}",
-                                "data": {"score": res.score, "reasons": [r.model_dump() for r in res.reasons]},
-                            },
+                            "error": {"code": code, "message": message,
+                                      "data": {"verdict_id": spec_res.id, "score": max(spec_res.score, arg_res.score),
+                                               "auto_approved": auto_approved, "reasons": reasons}},
                         }
                         self._emit(json.dumps(err, separators=(",", ":")))
                         continue
