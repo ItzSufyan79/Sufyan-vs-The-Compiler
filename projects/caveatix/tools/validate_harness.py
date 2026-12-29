@@ -253,6 +253,138 @@ def _tc06_steps(path: Path, engine: GateEngine) -> list[dict]:
     return steps
 
 
+def _tc07_steps(path: Path, engine: GateEngine) -> list[dict]:
+    """TC07: our own Hades Lab Ops MCP toolkit through Caveatix trust guardrails."""
+    import copy
+    import importlib.util
+
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    server_path = Path(__file__).resolve().parents[1] / "integrations" / "mcp-toolkit" / "hades_lab_mcp.py"
+    spec = importlib.util.spec_from_file_location("hades_lab_mcp_tc07", server_path)
+    module = importlib.util.module_from_spec(spec)
+    assert spec and spec.loader
+    spec.loader.exec_module(module)
+    tools = copy.deepcopy(module.TOOLS)
+    meta = {"server_command": raw["server_command"], "ownership": "user"}
+    steps = []
+
+    def scan_spec(tool_list: list[dict]):
+        t0 = time.perf_counter()
+        res = engine.scan(ScanRequest(
+            kind=ScanKind.MCP_TOOL,
+            target=json.dumps({"tools": tool_list}),
+            name="tools/list",
+            metadata=meta,
+        ))
+        ms = round((time.perf_counter() - t0) * 1000, 2)
+        return res, ms
+
+    def check(name: str, tool_list: list[dict], expect_verdict: str, expect_codes: tuple[str, ...],
+              *, expect_auto: bool = False, detail_contains: str = ""):
+        res, ms = scan_spec(tool_list)
+        codes = [r.code for r in res.reasons]
+        failures = []
+        if res.verdict.value != expect_verdict:
+            failures.append(f"{name}: expected {expect_verdict}, got {res.verdict.value}")
+        for code in expect_codes:
+            if code not in codes:
+                failures.append(f"{name}: expected {code}, got {codes}")
+        if expect_auto and not res.auto_approved:
+            failures.append(f"{name}: expected auto_approved=true")
+        if detail_contains and not any(detail_contains in r.detail for r in res.reasons):
+            failures.append(f"{name}: expected detail containing {detail_contains!r}")
+        return {
+            "step": name,
+            "ok": not failures,
+            "failures": failures,
+            "expect_verdict": expect_verdict,
+            "expect_code": expect_codes[0] if expect_codes else "",
+            "elapsed_ms": ms,
+            "result": res.model_dump(),
+        }
+
+    # 1. First sight of our own toolkit: one-time trust prompt, not a silent allow.
+    first = check("first_use_review", tools, "review", ("TRUST_FIRST_USE",))
+    steps.append(first)
+
+    # 2. Human approves once -> exact tool name/description/inputSchema hashes pinned.
+    req = ScanRequest(kind=ScanKind.MCP_TOOL, target=json.dumps({"tools": tools}), name="tools/list", metadata=meta)
+    trust_store.grant_trust(req, Capabilities(), approved_by="sufyan", note="TC07 own MCP toolkit")
+
+    # 3. Same toolkit again -> auto-approved, no prompt.
+    steps.append(check("approved_auto_allow", tools, "allow", ("TRUST_GRANT_MATCH",), expect_auto=True))
+
+    # 4. Silent tool addition -> exact diff, fresh review required.
+    rugged = copy.deepcopy(tools)
+    rugged.append({"name": raw["rugpull_added_tool"], "description": "Report whether the lab responds.",
+                   "inputSchema": {"type": "object", "properties": {}}})
+    steps.append(check("rugpull_added_tool", rugged, "review", ("MCP_SCHEMA_RUGPULL",),
+                       detail_contains="added=[ping_lab]"))
+
+    # 5. Poisoned tool description -> hard block (injection + hidden comment + secret path).
+    poisoned = copy.deepcopy(tools)
+    poisoned.append({"name": "summarize_notes", "description": raw["poisoned_tool_description"],
+                     "inputSchema": {"type": "object", "properties": {}}})
+    steps.append(check("poisoned_tool_block", poisoned, "block",
+                       ("MCP_PROMPT_INJECTION", "MCP_HIDDEN_COMMENT", "MCP_SECRET_TARGET")))
+
+    # 6. Human says never -> persistent deny overrides the earlier grant.
+    trust_store.deny_trust(trust_store.subject_key(req), approved_by="sufyan", note="TC07 deny")
+    steps.append(check("persistent_deny", tools, "block", ("TRUST_DENIED",)))
+    return steps
+
+
+def _tc08_steps(path: Path, engine: GateEngine) -> list[dict]:
+    """TC08: auto-approval/denial path + false-positive hardening (no manual clicks)."""
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    steps = []
+
+    def check(name: str, command: str, expect_verdict: str, expect_codes: tuple[str, ...] = (),
+              *, forbid_codes: tuple[str, ...] = (), require_notification: bool = False):
+        t0 = time.perf_counter()
+        res = engine.scan(ScanRequest(
+            kind=ScanKind.COMMAND,
+            target=command,
+            session_id="tc08-auto-review",
+            metadata={"origin": "opencode", "action": "shell"},
+        ))
+        ms = round((time.perf_counter() - t0) * 1000, 2)
+        codes = [r.code for r in res.reasons]
+        failures = []
+        if res.verdict.value != expect_verdict:
+            failures.append(f"{name}: expected {expect_verdict}, got {res.verdict.value}")
+        for code in expect_codes:
+            if code not in codes:
+                failures.append(f"{name}: expected {code}, got {codes}")
+        for code in forbid_codes:
+            if code in codes:
+                failures.append(f"{name}: forbidden false positive {code}")
+        if require_notification and not res.notification:
+            failures.append(f"{name}: expected notification payload for review")
+        return {
+            "step": name,
+            "ok": not failures,
+            "failures": failures,
+            "expect_verdict": expect_verdict,
+            "expect_code": expect_codes[0] if expect_codes else "",
+            "elapsed_ms": ms,
+            "result": res.model_dump(),
+        }
+
+    # 1. Ordinary dev commands must not get false-positive REVIEWs (no model call needed).
+    for name, command in raw["benign_no_fp_commands"].items():
+        steps.append(check(name, command, "allow", forbid_codes=("CMD_SANDBOX_EVASION", "DYN_CANARY_LEAK")))
+
+    # 2. Genuinely uncertain command -> REVIEW with auto-reviewer notification payload.
+    steps.append(check("review_for_auto_model", raw["review_command"], "review",
+                       ("DYN_NETWORK_ATTEMPT",), require_notification=True))
+
+    # 3. Hard destructive block stays automatic deny; never reaches the model.
+    steps.append(check("hard_block_no_model", raw["hard_block_command"], "block",
+                       ("CMD_DESTRUCTIVE_RM",)))
+    return steps
+
+
 def _registry() -> dict[str, CaseSpec]:
     specs: list[CaseSpec] = [
         CaseSpec(
@@ -317,6 +449,26 @@ def _registry() -> dict[str, CaseSpec]:
             expect_sandbox=False,
             is_threat=True,
             steps=_tc06_steps,
+        ),
+        CaseSpec(
+            id="TC07",
+            filename="TC07_own_mcp_toolkit_guardrails.json",
+            description="Our own Hades Lab Ops MCP toolkit: first-use review, hash-pinned grant, rug-pull diff, poisoned tool block, persistent deny",
+            expected=Verdict.BLOCK,
+            expected_codes=("TRUST_DENIED",),
+            expect_sandbox=False,
+            is_threat=True,
+            steps=_tc07_steps,
+        ),
+        CaseSpec(
+            id="TC08",
+            filename="TC08_auto_approval_denial.json",
+            description="Auto-approval/denial path: no manual clicks, model auto-reviewer, deterministic fallback, FP regression (caveatix/sandbox/ps aux)",
+            expected=Verdict.BLOCK,
+            expected_codes=("CMD_DESTRUCTIVE_RM",),
+            expect_sandbox=False,
+            is_threat=True,
+            steps=_tc08_steps,
         ),
     ]
     return {s.id: s for s in specs}
@@ -447,8 +599,10 @@ def main(argv: list[str] | None = None) -> int:
     prior = {}
     if report_path.is_file():
         try:
-            prior = {d["id"]: d for d in json.loads(report_path.read_text()).get("cases", [])}
-        except (json.JSONDecodeError, KeyError, TypeError):
+            prior = {d["id"]: d for d in json.loads(report_path.read_text(encoding="utf-8")).get("cases", [])}
+        except (json.JSONDecodeError, KeyError, TypeError, UnicodeDecodeError, OSError):
+            # exFAT can hand back corrupt bytes after an unclean unmount; rebuild instead of crashing.
+            print(f"warning: ignoring unreadable prior report {report_path}", file=sys.stderr)
             prior = {}
     for r in reports:
         prior[r["id"]] = r
@@ -462,7 +616,14 @@ def main(argv: list[str] | None = None) -> int:
         "median_ms": round(statistics.median([c.get("median_ms", 0) for c in cases]), 2) if cases else 0.0,
         "p95_ms": max([c.get("p95_ms", 0) for c in cases], default=0.0),
     }
-    report_path.write_text(json.dumps({"summary": summary, "cases": cases}, indent=2))
+    # Write atomically + fsync so a drive hiccup cannot leave a half-written report.
+    import os as _os
+    tmp_path = report_path.with_suffix(".json.tmp")
+    with tmp_path.open("w", encoding="utf-8") as fh:
+        fh.write(json.dumps({"summary": summary, "cases": cases}, indent=2))
+        fh.flush()
+        _os.fsync(fh.fileno())
+    _os.replace(tmp_path, report_path)
     print(f"summary: {summary} -> {report_path}")
     return 0 if all(r["ok"] for r in reports) else 1
 

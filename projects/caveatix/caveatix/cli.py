@@ -83,7 +83,31 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         # allow/deny by verdict id: pull the exact audited request so schema pinning is exact.
+        # Fall back to the running HTTP service when this shell points at a different audit file.
         from .api import DEFAULT_AUDIT
+
+        def _service_call(path: str, payload: dict) -> dict | None:
+            import os
+            import urllib.request
+            base = os.environ.get("CAVEATIX_API", "http://127.0.0.1:8787").rstrip("/")
+            data = json.dumps(payload).encode("utf-8")
+            req_obj = urllib.request.Request(base + path, data=data, method="POST",
+                                             headers={"content-type": "application/json"})
+            try:
+                with urllib.request.urlopen(req_obj, timeout=3) as resp:
+                    return json.loads(resp.read().decode("utf-8"))
+            except Exception:
+                return None
+
+        if args.trust_action == "allow":
+            # Prefer the service when it holds this verdict so server and CLI share one trust store.
+            remote = _service_call(f"/approve/{args.target}", {
+                "approved_by": args.by, "note": args.note, "remember": True,
+            })
+            if remote and remote.get("status") == "approved":
+                print(f"granted (via service): {remote.get('trust_grant_id')} subject={remote.get('subject')}")
+                return 0
+
         req = None
         caps = Capabilities()
         if DEFAULT_AUDIT.is_file():
@@ -97,8 +121,15 @@ def main(argv: list[str] | None = None) -> int:
                     caps = Capabilities(**(entry.get("result", {}).get("capabilities") or {}))
                     break
         if req is None:
-            print(f"verdict id {args.target} not found in {DEFAULT_AUDIT}; "
-                  "run 'caveatix trust allow <verdict_id>' from the approval notification", file=sys.stderr)
+            remote = _service_call(f"/{args.trust_action}/{args.target}", {
+                "approved_by": args.by, "note": args.note, "remember": True,
+            })
+            if remote and remote.get("status") in {"approved", "denied"}:
+                print(f"{remote['status']} (via service): {remote.get('trust_grant_id') or remote.get('rule_id') or ''} "
+                      f"subject={remote.get('subject', '')}".strip())
+                return 0
+            print(f"verdict id {args.target} not found in {DEFAULT_AUDIT} or on local Caveatix service; "
+                  "check CAVEATIX_AUDIT_LOG", file=sys.stderr)
             return 1
         if args.trust_action == "allow":
             rec = trust_store.grant_trust(req, caps, approved_by=args.by, note=args.note)

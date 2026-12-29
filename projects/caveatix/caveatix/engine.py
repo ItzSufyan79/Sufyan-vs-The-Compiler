@@ -180,7 +180,8 @@ class GateEngine:
         auto_approved = False
 
         # Layer 3: one-time human trust for user-owned MCP toolkits / frameworks.
-        if req.kind == ScanKind.MCP_TOOL:
+        # Per-tool content and argument scans from the proxy skip trust: grants are pinned to the full spec.
+        if req.kind == ScanKind.MCP_TOOL and not (req.metadata or {}).get("skip_trust"):
             decision = resolve_trust(req, caps)
             if decision.reason is not None:
                 reasons = [decision.reason] + reasons

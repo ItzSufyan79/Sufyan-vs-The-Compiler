@@ -157,20 +157,23 @@ For MCP calls over HTTP, include `"session_id": "agent-run-42"` and `"metadata":
 
 The gate is wired directly into **OpenCode V2** via `ctx.permission.hook("evaluate")` — no shell wrapper, no external proxy.
 
-**Installed on Hades:** `~/.config/opencode/plugins/caveatix.js` (symlink to `projects/caveatix/integrations/opencode/caveatix.js`), auto-discovered by OpenCode; verify with `opencode plugin list` → `caveatix.gate`.
+**Source of truth:** `projects/caveatix/integrations/opencode/caveatix.js`. Currently **unhooked** from live OpenCode on Hades by request (`~/.config/opencode/plugins/` is empty and `hades-lab` MCP is removed from `opencode.jsonc`). To re-enable later, symlink it into `~/.config/opencode/plugins/caveatix.js` and confirm with `opencode plugin list` → `caveatix.gate`.
 
 What it does on every `shell` command OpenCode's permission scanner produces:
 
 | Caveatix verdict | OpenCode effect | Human sees |
 |---|---|---|
-| `ALLOW` | unchanged (default allow-all stays instant) | nothing |
-| `REVIEW` | forced `ask` + push notification to phone | reason codes + `caveatix trust allow <id>` / `deny <id>` |
-| `BLOCK` | forced `deny` | reason codes, route, layers |
+| `ALLOW` | unchanged (default allow-all stays instant, no model call) | nothing |
+| `REVIEW` | auto-decided by the Caveatix Auto-Reviewer: `allow` or `deny`, no manual prompt (default `review=auto`) | `AUTO_ALLOW` stays silent; `AUTO_DENY` pushes to phone + reason codes |
+| `BLOCK` | forced `deny` (model is never consulted) | reason codes, route, layers |
 
+- **No manual clicking on REVIEW by default.** The plugin calls OpenCode's `generate.text` with a strict JSON prompt while treating the command JSON as untrusted data. The model replies `allow` or `deny`; the plugin enforces the verdict, records an `auto_decision` audit row via `POST /auto-decision`, and keeps going. If the model is unavailable (e.g. free quota exhausted), times out, or returns unparseable output, the deterministic fallback decides — **default `deny` (fail-closed)** — still with no manual stop.
+- Prefer the old prompt? Set `CAVEATIX_OPENCODE_REVIEW_MODE=ask`. Force a pure policy mode with `review=allow` or `review=deny` if you want no model involvement at all.
 - OpenCode's `sessionID` becomes Caveatix's `session_id` → session taint chains work on real agent sessions.
-- One-time trust works for shell commands too: `caveatix trust allow <verdict_id>` pins SHA-256 of the exact command; the next identical command passes silently (`TRUST_GRANT_MATCH`, `auto_approved=true`). A changed command asks again; `caveatix trust deny <verdict_id>` is persistent; hard blocks can never be overridden by a grant.
+- One-time trust works for shell commands too: `caveatix trust allow <verdict_id>` pins SHA-256 of the exact command; the next identical command passes silently (`TRUST_GRANT_MATCH`, `auto_approved=true`). A changed command goes back through REVIEW; `caveatix trust deny <verdict_id>` is persistent; hard blocks can never be overridden by a grant.
+- False-positive hardening in this loop: benign dev commands that merely mention `caveatix`/`sandbox`/`bwrap` in a path or argument are no longer flagged `CMD_SANDBOX_EVASION`; canary env vars are loaded inside the `bwrap` sandbox from a private env file instead of `bwrap --setenv` argv, so `ps aux` inside detonation no longer trips `DYN_CANARY_LEAK`.
 - `/caveatix` slash command pushes gate health + last 5 verdicts to your phone.
-- Env knobs: `CAVEATIX_API` (`http://127.0.0.1:8787`), `CAVEATIX_OPENCODE_TIMEOUT_MS` (2500), `CAVEATIX_OPENCODE_FAIL` (`ask`|`deny`|`allow`, default `ask` — fail-closed if the service is down), `CAVEATIX_OPENCODE_PUSH` (`0` disables phone push), `CAVEATIX_OPENCODE_ACTIONS` (`shell`).
+- Env knobs: `CAVEATIX_API` (`http://127.0.0.1:8787`), `CAVEATIX_OPENCODE_TIMEOUT_MS` (2500), `CAVEATIX_OPENCODE_FAIL` (`ask`|`deny`|`allow`, default `ask` — fail-closed if the service is down), `CAVEATIX_OPENCODE_PUSH` (`0` disables phone push), `CAVEATIX_OPENCODE_ACTIONS` (`shell`), `CAVEATIX_OPENCODE_REVIEW_MODE` (`auto`|`ask`|`allow`|`deny`, default `auto`), `CAVEATIX_OPENCODE_AUTO_MODEL` (`providerID/modelID`, default: OpenCode's current default model), `CAVEATIX_OPENCODE_AUTO_TIMEOUT_MS` (12000), `CAVEATIX_OPENCODE_AUTO_FALLBACK` (`deny`|`allow`|`ask`, default `deny`).
 - On the Mac, install the same file into `~/.config/opencode/plugins/` and point `CAVEATIX_API` at a local Caveatix instance (or over Tailscale to Hades).
 
 ---
@@ -190,7 +193,7 @@ PYTHONPATH=~/Sufyan-vs-The-Compiler/projects/caveatix \
 cd ~/Sufyan-vs-The-Compiler/projects/caveatix && pytest -q
 ```
 
-Current cases: `TC01` benign dev baseline, `TC02` one-time MCP trust, `TC03` malicious credential harvester, `TC04` slopsquat `setup.py`, `TC05` MCP prompt injection + taint, `TC06` OpenCode shell gate + one-time command trust. Current result: **6/6, 100% detection, 0% FP, median 0.68 ms, p95 77.66 ms**.
+Current cases: `TC01` benign dev baseline, `TC02` one-time MCP trust, `TC03` malicious credential harvester, `TC04` slopsquat `setup.py`, `TC05` MCP prompt injection + taint, `TC06` OpenCode shell gate + one-time command trust, `TC07` our own Hades Lab Ops MCP toolkit guardrails (first-use review, hash-pinned grant, rug-pull diff, poisoned tool block, persistent deny), `TC08` auto-approval/denial path + false-positive regression (mentions of caveatix/sandbox, `ps aux` canary). Current result: **8/8, 100% detection, 0% FP, median 0.69 ms, p95 61.44 ms**.
 
 ---
 
@@ -204,6 +207,8 @@ Current cases: `TC01` benign dev baseline, `TC02` one-time MCP trust, `TC03` mal
 | `CAVEATIX_TRUST_LOG` | `caveatix-trust.jsonl` | Grants and deny rules |
 | `CAVEATIX_TAINT_LOG` | `caveatix-taint.jsonl` | Session taint events |
 | `CAVEATIX_ALLOW_REVIEW` | `0` | MCP proxy review bypass (off) |
+| `CAVEATIX_OPENCODE_REVIEW_MODE` | `auto` | OpenCode plugin REVIEW handling: `auto` (model auto-reviewer), `ask` (legacy manual prompt), `allow` / `deny` (deterministic) |
+| `CAVEATIX_OPENCODE_AUTO_FALLBACK` | `deny` | What the auto-reviewer does when the model is unavailable/invalid: `deny`, `allow`, or `ask` |
 
 **`bwrap` (default on Hades):** restricted root — only `/usr`, `/bin`, `/lib`, `/etc` read-only; `/home`, `/root`, `/run`, `/var` are empty tmpfs; `--unshare-net`, `--unshare-pid`, memory/file-size caps; realistic canary credentials (`AWS_ACCESS_KEY_ID`, `GITHUB_TOKEN`, `OPENAI_API_KEY`, OpenSSH key), redacted from audit; only exact file paths named in the command are bind-mounted read-only.
 

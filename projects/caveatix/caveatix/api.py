@@ -26,6 +26,18 @@ class ApprovalRequest(BaseModel):
     remember: bool = True  # One-time human approval becomes a scoped trust grant.
 
 
+class AutoDecisionRequest(BaseModel):
+    """Decision produced automatically (model auto-reviewer or deterministic policy)."""
+
+    verdict_id: str
+    effect: str  # "allow" | "deny"
+    reason: str = ""
+    model: str = ""
+    source: str = "model"
+    action: str = ""
+    session_id: str = ""
+
+
 def _append_audit(record: dict) -> None:
     DEFAULT_AUDIT.parent.mkdir(parents=True, exist_ok=True)
     with DEFAULT_AUDIT.open("a", encoding="utf-8") as fh:
@@ -42,6 +54,27 @@ def scan(req: ScanRequest) -> ScanResult:
     result = engine.scan(req)
     _append_audit({"event": "scan", "request": req.model_dump(), "result": result.model_dump()})
     return result
+
+
+@app.post("/auto-decision")
+def auto_decision(body: AutoDecisionRequest) -> dict:
+    """Record an automated allow/deny decision (used by the OpenCode auto-reviewer)."""
+    if body.effect not in {"allow", "deny"}:
+        raise HTTPException(status_code=400, detail="effect must be 'allow' or 'deny'")
+    record = {
+        "event": "auto_decision",
+        "verdict_id": body.verdict_id,
+        "effect": body.effect,
+        "reason": body.reason,
+        "model": body.model,
+        "source": body.source,
+        "action": body.action,
+        "session_id": body.session_id,
+        "approved_by": "caveatix-auto-model" if body.source == "model" else f"caveatix-auto-{body.source}",
+        "remember": False,
+    }
+    _append_audit(record)
+    return {"status": "recorded", **record}
 
 
 @app.get("/audit", response_model=list[dict])

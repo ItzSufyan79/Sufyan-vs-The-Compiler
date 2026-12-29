@@ -96,10 +96,23 @@ DESTRUCTIVE_LOCAL_RULES: tuple[tuple[str, str, int, str, str | None], ...] = (
 )
 
 # Commands that try to detect or outlast a short detonation window.
+# Keep these narrow: ordinary developer commands that merely mention Caveatix,
+# sandbox, or bwrap in a path/argument are NOT evasion. Match actual probes
+# (container marker files, sandbox binary lookups, sandbox env vars).
 SANDBOX_EVASION_PATTERNS = (
     (r"\bsleep\s+(?:[3-9]\d|[1-9]\d{2,})\b", "Long sleep exceeds short detonation windows"),
-    (r"/\.dockerenv\b|/proc/1/cgroup|/proc/self/cgroup", "Container marker check"),
-    (r"\b(?:CAVEATIX|bwrap|sandbox|containerd|podman)\b", "Sandbox/banner reconnaissance"),
+    (
+        r"/\.dockerenv\b|/run/\.containerenv\b|/proc/(?:1|self)/(?:cgroup|mountinfo|environ)\b",
+        "Container marker check",
+    ),
+    (
+        r"\b(?:which|command\s+-v|type|whereis|locate)\s+[^|;&]*\b(?:bwrap|bubblewrap|firejail|nsjail|containerd|podman)\b",
+        "Sandbox binary probe",
+    ),
+    (
+        r"\$\{?(?:SANDBOX|CONTAINER|DOCKER_CONTAINER|BWRAP|PODMAN|KUBERNETES_SERVICE|CAVEATIX_SANDBOX)[A-Z_]*\b",
+        "Sandbox environment variable probe",
+    ),
     (r"\benv\s*\|\s*grep\b|\bprintenv\b", "Environment reconnaissance"),
 )
 

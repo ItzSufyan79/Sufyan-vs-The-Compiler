@@ -61,8 +61,21 @@ class McpGateProxy:
     def _notify(self, method: str, params: dict) -> None:
         self._emit(json.dumps({"jsonrpc": "2.0", "method": method, "params": params}, separators=(",", ":")))
 
-    def _scan(self, kind: ScanKind, target: str, name: str | None = None, extra_meta: dict | None = None):
-        req = ScanRequest(kind=kind, target=target, name=name, metadata={**self._meta, **(extra_meta or {})})
+    def _scan(
+        self,
+        kind: ScanKind,
+        target: str,
+        name: str | None = None,
+        extra_meta: dict | None = None,
+        session_id: str | None = None,
+    ):
+        req = ScanRequest(
+            kind=kind,
+            target=target,
+            name=name,
+            session_id=session_id or os.environ.get("CAVEATIX_SESSION_ID") or None,
+            metadata={**self._meta, **(extra_meta or {})},
+        )
         result = self.engine.scan(req)
         _audit({"event": "mcp_gate", "kind": kind.value, "name": name, "request": req.model_dump(), "result": result.model_dump()})
         return req, result
@@ -82,14 +95,22 @@ class McpGateProxy:
                     tools = msg["result"]["tools"]
 
                 if tools:
-                    self._tools_spec = json.dumps(msg, separators=(",", ":"))
+                    # Pin the result object ({"tools":[...]}), not the JSON-RPC envelope,
+                    # so the hash covers every tool name/description/inputSchema.
+                    self._tools_spec = json.dumps(msg["result"], separators=(",", ":"))
                     kept = []
                     dropped = []
                     for tool in tools:
                         if not isinstance(tool, dict):
                             kept.append(tool)
                             continue
-                        _, res = self._scan(ScanKind.MCP_TOOL, _tool_text(tool), str(tool.get("name", "")))
+                        # Content-only scan for this tool; trust is decided once on the full spec.
+                        _, res = self._scan(
+                            ScanKind.MCP_TOOL,
+                            _tool_text(tool),
+                            str(tool.get("name", "")),
+                            extra_meta={"skip_trust": True},
+                        )
                         risk_reasons = [
                             r for r in res.reasons
                             if r.weight > 0 and not (r.code.startswith("TRUST_") or r.code == "MCP_SCHEMA_RUGPULL")
@@ -129,9 +150,19 @@ class McpGateProxy:
         tool_name = str(params.get("name", ""))
         arguments = params.get("arguments") or {}
         call_json = json.dumps({"name": tool_name, "arguments": arguments}, ensure_ascii=False)
+        # OpenCode forwards the real session id in params._meta["ai.opencode/sessionID"];
+        # thread it into session taint so MCP source->sink chains track real sessions.
+        meta = params.get("_meta") or {}
+        session_id = meta.get("ai.opencode/sessionID") or meta.get("session_id")
         spec_target = self._tools_spec or call_json
-        _, spec_res = self._scan(ScanKind.MCP_TOOL, spec_target, tool_name)
-        _, arg_res = self._scan(ScanKind.MCP_TOOL, call_json, tool_name, extra_meta={"tool_call": True})
+        _, spec_res = self._scan(ScanKind.MCP_TOOL, spec_target, tool_name, session_id=session_id)
+        _, arg_res = self._scan(
+            ScanKind.MCP_TOOL,
+            call_json,
+            tool_name,
+            extra_meta={"tool_call": True, "skip_trust": True},
+            session_id=session_id,
+        )
         severity = {Verdict.ALLOW: 0, Verdict.REVIEW: 1, Verdict.BLOCK: 2}
         verdict = spec_res.verdict if severity[spec_res.verdict] >= severity[arg_res.verdict] else arg_res.verdict
         auto_approved = spec_res.auto_approved and verdict == Verdict.ALLOW
@@ -162,7 +193,14 @@ class McpGateProxy:
                         code = -32000 if verdict == Verdict.BLOCK else -32001
                         reasons = [r.model_dump() for r in spec_res.reasons + arg_res.reasons]
                         trust_reason = next((r for r in spec_res.reasons if r.code.startswith("TRUST_") or r.code == "MCP_SCHEMA_RUGPULL"), None)
+                        top_codes = ", ".join(
+                            f"{r.code}(+{r.weight})"
+                            for r in sorted(spec_res.reasons + arg_res.reasons, key=lambda r: -r.weight)
+                            if r.weight > 0
+                        )[:220]
                         message = f"Caveatix {verdict.value}: {spec_res.recommended_action}"
+                        if top_codes:
+                            message += f" [{top_codes}]"
                         if trust_reason and verdict == Verdict.REVIEW:
                             message += " (one-time human approval required: caveatix trust allow " + spec_res.id + ")"
                         err = {

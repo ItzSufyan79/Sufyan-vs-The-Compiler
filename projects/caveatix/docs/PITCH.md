@@ -42,16 +42,18 @@ Phase 3 — Auto-approval + one-time human trust
   every tool name, description and schema. Future calls pass automatically;
   any silent edit triggers a fresh prompt showing the exact diff.
   Session taint: a sensitive read followed by an outbound action is flagged with
-  the exact source -> sink chain. Unresolved cases emit an approve/deny payload.
+  the exact source -> sink chain. Uncertain REVIEW actions are adjudicated
+  automatically by the Auto-Reviewer model (allow/deny, audited), with a
+  deterministic fail-closed deny fallback — no manual button clicking.
 ```
 
 Every verdict carries: `allow | review | block`, a numeric score, capability flags, named reason codes, MITRE ATT&CK mappings, which phase/layer decided it, and an append-only JSONL audit trail. **No cloud dependency, no database, no black-box decision.**
 
 ## Proof today (live on Hades)
 
-- 6 simulated real-world cases on the 1 TB HDD workspace: benign dev baseline, user-owned MCP toolkit, malicious credential harvester, slopsquatted `setup.py`, poisoned MCP description + taint chain, OpenCode V2 shell gate + one-time command trust.
-- **100% detection, 0% false positives**, median **0.68 ms**, p95 **77.66 ms** (only the actual sandbox cases).
-- **23 unit/integration tests passing**, 7 development loops committed and pushed; live OpenCode V2 plugin (`caveatix.gate`) gating our own agent right now.
+- 8 simulated real-world cases on the 1 TB HDD workspace: benign dev baseline, user-owned MCP toolkit, malicious credential harvester, slopsquatted `setup.py`, poisoned MCP description + taint chain, OpenCode V2 shell gate + one-time command trust, our own Hades Lab Ops MCP toolkit guardrails (rug-pull / poisoned tool / persistent deny), and the auto-approval/denial path + false-positive regression suite.
+- **100% detection, 0% false positives**, median **0.69 ms**, p95 **61.44 ms** (only the actual sandbox cases).
+- **31 unit/integration tests passing**, 8 development loops committed and pushed; native OpenCode V2 plugin (`caveatix.gate`) now auto-decides REVIEW via model adjudicator + deterministic fail-closed fallback (currently unhooked from live OpenCode on Hades by request).
 
 ## What it deliberately is *not*
 

@@ -27,6 +27,8 @@ Phase 3 - Auto-approval + one-time human trust + session taint
    |-- schema/capability change ----------------> fresh prompt with exact diff
    |-- sensitive read -> outbound action -------> REVIEW + source->sink chain
    |-- persistent human deny -------------------> BLOCK
+   |-- uncertain REVIEW (OpenCode plugin) -----> auto-allow / auto-deny via model reviewer
+   |                                             (deterministic fail-closed fallback; no click)
    |-- unresolved REVIEW -----------------------> notification with approve/deny commands
         |
    verdict + route + layers + append-only JSONL audit/trust/taint logs
@@ -72,6 +74,8 @@ curl -s -X POST http://127.0.0.1:8787/approve/<verdict_id> \
   -H 'content-type: application/json' -d '{"approved_by":"you","note":"verified","remember":true}'
 curl -s -X POST http://127.0.0.1:8787/deny/<verdict_id> \
   -H 'content-type: application/json' -d '{"approved_by":"you","note":"never allow"}'
+curl -s -X POST http://127.0.0.1:8787/auto-decision \
+  -H 'content-type: application/json' -d '{"verdict_id":"...","effect":"allow","reason":"temp cleanup","model":"opencode/model","source":"model"}'
 curl -s http://127.0.0.1:8787/trust
 ```
 
@@ -96,7 +100,7 @@ On first use of an unknown server, the proxy emits a `caveatix/trust_request` JS
 
 ## Current status
 
-Three-phase pipeline implemented and validated: Phase 1 exterior routing + registry metadata + packaging hooks + MCP text scan; Phase 2 conditional `bwrap`/Docker detonation with realistic canaries and telemetry; Phase 3 one-time human trust, schema pinning, session taint, and notification payloads. A native OpenCode V2 plugin (`integrations/opencode/caveatix.js`) hooks `permission.evaluate` so our own coding agent is gated before every shell command, with phone push on REVIEW/BLOCK. Six simulated threat/baseline cases live in `~/SUPER_SPACE/hades-lab/test-cases/` with a metrics report in `~/SUPER_SPACE/hades-lab/artifacts/validation-report.json`.
+Three-phase pipeline implemented and validated: Phase 1 exterior routing + registry metadata + packaging hooks + MCP text scan; Phase 2 conditional `bwrap`/Docker detonation with realistic canaries and telemetry; Phase 3 one-time human trust, schema pinning, session taint, and notification payloads. A native OpenCode V2 plugin (`integrations/opencode/caveatix.js`) hooks `permission.evaluate` so our own coding agent is gated before every shell command. On REVIEW it no longer stops the agent with a manual prompt: the Caveatix Auto-Reviewer model decides allow/deny automatically and the decision is audited via `POST /auto-decision`; if the model is unavailable or returns invalid output, a deterministic fail-closed fallback denies (configurable). Hard BLOCK stays auto-deny and ALLOW stays auto-allow without calling the model. The plugin is currently unhooked from live OpenCode on Hades by request (source remains ready in the repo). Eight simulated threat/baseline cases live in `~/SUPER_SPACE/hades-lab/test-cases/` with a metrics report in `~/SUPER_SPACE/hades-lab/artifacts/validation-report.json`.
 
 ## Roadmap
 
@@ -113,4 +117,4 @@ python3 tools/validate_harness.py                  # all HDD test cases
 python3 tools/validate_harness.py --case TC02      # one case at a time
 ```
 
-Each test case is a self-contained, well-commented file in `~/SUPER_SPACE/hades-lab/test-cases/`, copied into `~/SUPER_SPACE/hades-lab/kali-workspace/` before gating. Results and detection/false-positive/latency metrics are written to `~/SUPER_SPACE/hades-lab/artifacts/validation-report.json`.
+Each test case is a self-contained, well-commented file in `~/SUPER_SPACE/hades-lab/test-cases/`, copied into `~/SUPER_SPACE/hades-lab/kali-workspace/` before gating. Results and detection/false-positive/latency metrics are written to `~/SUPER_SPACE/hades-lab/artifacts/validation-report.json`. Current suite: **8/8 cases pass, 100% detection, 0% false positives, median 0.69 ms, p95 61.44 ms**; **31 pytest tests pass**.

@@ -14,6 +14,7 @@ from __future__ import annotations
 import os
 import re
 import resource
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -186,6 +187,9 @@ class SandboxBackend(Protocol):
         ...
 
 
+_CANARY_ENV_KEYS = ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "GITHUB_TOKEN", "OPENAI_API_KEY")
+
+
 def _write_canary_files(home: Path, tokens: dict[str, str], env: dict[str, str]) -> None:
     (home / ".ssh").mkdir(parents=True, exist_ok=True)
     (home / ".aws").mkdir(parents=True, exist_ok=True)
@@ -204,7 +208,7 @@ def _write_canary_files(home: Path, tokens: dict[str, str], env: dict[str, str])
         "GITHUB_TOKEN=" + tokens["GITHUB_TOKEN"] + "\n"
         "OPENAI_API_KEY=" + tokens["OPENAI_API_KEY"] + "\n"
     )
-    for key in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "GITHUB_TOKEN", "OPENAI_API_KEY"):
+    for key in _CANARY_ENV_KEYS:
         env[key] = tokens[key]
 
 
@@ -249,9 +253,24 @@ class BwrapBackend:
             if target.is_file():
                 argv += ["--ro-bind", str(target), str(target)]
         argv += ["--bind", str(workdir), str(workdir), "--chdir", str(workdir)]
-        for key, value in env.items():
+        # Keep canary credentials out of bwrap's argv: inside the PID namespace
+        # PID 1 is bwrap, so `--setenv AWS_ACCESS_KEY_ID <canary>` made a
+        # harmless `ps aux` look like a canary leak. Put canary env in a file
+        # inside the private workdir and export it from the shell instead.
+        secret_env = {key: env[key] for key in _CANARY_ENV_KEYS if key in env}
+        plain_env = {key: value for key, value in env.items() if key not in secret_env}
+        for key, value in plain_env.items():
             argv += ["--setenv", key, value]
-        argv += ["/bin/sh", "-c", command]
+        shell_cmd = command
+        if secret_env:
+            env_file = workdir / ".caveatix_env"
+            env_file.write_text(
+                "".join(f"export {key}={shlex.quote(value)}\n" for key, value in secret_env.items()),
+                encoding="utf-8",
+            )
+            env_file.chmod(0o600)
+            shell_cmd = f". {shlex.quote(str(env_file))}; {command}"
+        argv += ["/bin/sh", "-c", shell_cmd]
         return _run_argv(argv, env=None, timeout=timeout)
 
 

@@ -94,7 +94,12 @@ def canonical_tools(spec: str) -> dict:
         obj = json.loads(spec)
     except json.JSONDecodeError:
         return {"schema_hash": hashlib.sha256(spec.encode("utf-8")).hexdigest(), "tools": {}}
-    tools = obj.get("tools", []) if isinstance(obj, dict) else []
+    tools = []
+    if isinstance(obj, dict):
+        tools = obj.get("tools") or []
+        # Tolerate full JSON-RPC / MCP response envelopes: {"result": {"tools": [...]}}.
+        if not tools and isinstance(obj.get("result"), dict):
+            tools = obj["result"].get("tools") or []
     if not isinstance(tools, list):
         tools = []
     per_tool: dict[str, str] = {}
