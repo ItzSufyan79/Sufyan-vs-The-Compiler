@@ -30,7 +30,9 @@
  *   CAVEATIX_OPENCODE_AUTO_LOCAL_URL     OpenAI-compatible local model server base URL
  *                                        (e.g. http://127.0.0.1:8088 from mlx_lm.server);
  *                                        when set, local model is used instead of OpenCode generate
- *   CAVEATIX_OPENCODE_AUTO_LOCAL_MODEL   model field sent to local server (default "default")
+ *   CAVEATIX_OPENCODE_AUTO_LOCAL_MODEL   model field sent to local server (default "default_model";
+ *                                        for mlx_lm.server use its "default_model" alias — sending
+ *                                        another id makes it fetch/load that HF repo without the adapter)
  *   CAVEATIX_OPENCODE_AUTO_LOCAL_NAME    audit label for local model (default "caveatix-local")
  *   CAVEATIX_OPENCODE_AUTO_LOCAL_TIMEOUT_MS default: same as AUTO_TIMEOUT_MS
  */
@@ -50,7 +52,7 @@ const AUTO_MODEL_SPEC = process.env.CAVEATIX_OPENCODE_AUTO_MODEL || "";
 const AUTO_TIMEOUT_MS = Math.max(1000, Number(process.env.CAVEATIX_OPENCODE_AUTO_TIMEOUT_MS || 12000));
 const AUTO_FALLBACK = (process.env.CAVEATIX_OPENCODE_AUTO_FALLBACK || "deny").toLowerCase();
 const AUTO_LOCAL_URL = (process.env.CAVEATIX_OPENCODE_AUTO_LOCAL_URL || "").replace(/\/$/, "");
-const AUTO_LOCAL_MODEL = process.env.CAVEATIX_OPENCODE_AUTO_LOCAL_MODEL || "default";
+const AUTO_LOCAL_MODEL = process.env.CAVEATIX_OPENCODE_AUTO_LOCAL_MODEL || "default_model";
 const AUTO_LOCAL_NAME = process.env.CAVEATIX_OPENCODE_AUTO_LOCAL_NAME || "caveatix-local";
 const AUTO_LOCAL_TIMEOUT_MS = Math.max(
   1000,

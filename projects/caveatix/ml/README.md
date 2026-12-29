@@ -63,9 +63,16 @@ ssh -N -L 8088:127.0.0.1:8088 mac &
 
 # In the OpenCode environment on Hades:
 export CAVEATIX_OPENCODE_AUTO_LOCAL_URL=http://127.0.0.1:8088
-export CAVEATIX_OPENCODE_AUTO_LOCAL_MODEL=caveatix-local
-export CAVEATIX_OPENCODE_AUTO_LOCAL_NAME=caveatix-local
+export CAVEATIX_OPENCODE_AUTO_LOCAL_MODEL=default_model   # already the default
+export CAVEATIX_OPENCODE_AUTO_LOCAL_NAME=caveatix-local   # audit label only
 ```
+
+> **`mlx_lm.server` gotcha:** the request `model` field must be `default_model`
+> (the alias `mlx_lm.server` maps to `--model` + `--adapter-path`). Sending any
+> other id (e.g. the HF repo name, `default`, or `caveatix-local`) makes the
+> server download/load that repo **without the adapter**, silently degrading
+> decisions. The plugin defaults to `default_model`; keep it that way unless you
+> run a different server.
 
 The plugin sends the exact same system prompt + untrusted `ACTION_JSON`, parses
 strict JSON, records `source="local-model"` in the audit trail, and falls back

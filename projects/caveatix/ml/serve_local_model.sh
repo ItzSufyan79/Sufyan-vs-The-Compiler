@@ -9,8 +9,12 @@
 #   # On Hades (SSH tunnel keeps the model off the network):
 #   ssh -N -L 8088:127.0.0.1:8088 mac &
 #   export CAVEATIX_OPENCODE_AUTO_LOCAL_URL=http://127.0.0.1:8088
-#   export CAVEATIX_OPENCODE_AUTO_LOCAL_MODEL=caveatix-local
-#   export CAVEATIX_OPENCODE_AUTO_LOCAL_NAME=caveatix-local
+#   export CAVEATIX_OPENCODE_AUTO_LOCAL_MODEL=default_model   # mlx_lm.server alias
+#   export CAVEATIX_OPENCODE_AUTO_LOCAL_NAME=caveatix-local   # audit label only
+#
+# IMPORTANT: mlx_lm.server maps the request model "default_model" to the
+# --model + --adapter-path above. Any other model string makes the server
+# fetch/load a different HF repo without the adapter.
 #
 # If the server is down or slow, the plugin's deterministic fallback still
 # decides (default deny); hard blocks never reach the model in any case.
