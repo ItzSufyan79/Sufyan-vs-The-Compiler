@@ -94,17 +94,27 @@ Blocked tools disappear from `tools/list`; blocked or unapproved `tools/call` re
 
 On first use of an unknown server, the proxy emits a `caveatix/trust_request` JSON-RPC notification with the exact command to approve or deny once. Approving pins the SHA-256 hash of every tool name, description, and input schema; future calls pass automatically with `TRUST_GRANT_MATCH` until the schema changes (`MCP_SCHEMA_RUGPULL`) or the grant is revoked.
 
-## ML hook (optional, future)
+## Local small Auto-Reviewer model (optional)
 
-`GateEngine(ml_scorer=...)` accepts `callable(ScanRequest) -> (int_delta, Reason | None)`. On an Apple Silicon Mac, a LoRA-tuned `Qwen2.5-Coder-7B` via `mlx-lm` can be wired in as `ml_scorer` without changing the gate, CLI, or proxy. The deterministic rules stay authoritative for hard blocks.
+`GateEngine(ml_scorer=...)` accepts `callable(ScanRequest) -> (int_delta, Reason | None)` for a second-opinion scorer. Separately, the OpenCode plugin can send uncertain REVIEW actions to a locally-served small model via `CAVEATIX_OPENCODE_AUTO_LOCAL_URL` (OpenAI-compatible, e.g. `mlx_lm.server` on the Mac M2 with a LoRA adapter); hard blocks never reach it and any error/timeout/invalid JSON falls back deterministically to `deny`.
+
+Trained and evaluated in `projects/caveatix/ml/` (all inert synthetic commands; nothing executed, no real secrets):
+
+| Model (`Qwen2.5-Coder-0.5B-Instruct`) | Held-out test (165) | Hand benchmark (28) | OOD probes (48) | Blind same-context (38) |
+|---|---|---|---|---|
+| Base | 59.5% acc, 27.2% deny recall, 25 invalid | 67.9% acc, 25% deny recall | — | — |
+| **LoRA v2 (1500 iters)** | **97.0% acc, 100% deny recall, 6.4% FP, 0 invalid** | **28/28 (100%)** | **48/48 (100%)** | **94.7% acc, 100% deny recall, 14.3% FP (2 benign denials)** |
+
+All remaining errors are fail-closed false positives on benign commands; no malicious example was allowed. Base weights stay in the Mac Hugging Face cache; dataset, adapter, logs, and eval predictions live on the 1 TB HDD at `~/SUPER_SPACE/hades-lab/datasets/caveatix-auto-review/` and `~/SUPER_SPACE/hades-lab/models/caveatix-auto-review/`.
 
 ## Current status
 
-Three-phase pipeline implemented and validated: Phase 1 exterior routing + registry metadata + packaging hooks + MCP text scan; Phase 2 conditional `bwrap`/Docker detonation with realistic canaries and telemetry; Phase 3 one-time human trust, schema pinning, session taint, and notification payloads. A native OpenCode V2 plugin (`integrations/opencode/caveatix.js`) hooks `permission.evaluate` so our own coding agent is gated before every shell command. On REVIEW it no longer stops the agent with a manual prompt: the Caveatix Auto-Reviewer model decides allow/deny automatically and the decision is audited via `POST /auto-decision`; if the model is unavailable or returns invalid output, a deterministic fail-closed fallback denies (configurable). Hard BLOCK stays auto-deny and ALLOW stays auto-allow without calling the model. The plugin is currently unhooked from live OpenCode on Hades by request (source remains ready in the repo). Eight simulated threat/baseline cases live in `~/SUPER_SPACE/hades-lab/test-cases/` with a metrics report in `~/SUPER_SPACE/hades-lab/artifacts/validation-report.json`.
+Three-phase pipeline implemented and validated: Phase 1 exterior routing + registry metadata + packaging hooks + MCP text scan; Phase 2 conditional `bwrap`/Docker detonation with realistic canaries and telemetry; Phase 3 one-time human trust, schema pinning, session taint, and notification payloads. A native OpenCode V2 plugin (`integrations/opencode/caveatix.js`) hooks `permission.evaluate` so our own coding agent is gated before every shell command. On REVIEW it no longer stops the agent with a manual prompt: the Caveatix Auto-Reviewer decides allow/deny automatically (OpenCode's model or a local `mlx_lm.server` adapter) and the decision is audited via `POST /auto-decision`; if the model is unavailable or returns invalid output, a deterministic fail-closed fallback denies (configurable). Hard BLOCK stays auto-deny and ALLOW stays auto-allow without calling the model. The plugin is currently unhooked from live OpenCode on Hades by request (source remains ready in the repo). Eight simulated threat/baseline cases live in `~/SUPER_SPACE/hades-lab/test-cases/` with a metrics report in `~/SUPER_SPACE/hades-lab/artifacts/validation-report.json`.
 
 ## Roadmap
 
-- Optional ML intent scorer (`mlx-lm` on Mac M2), trained on OpenSSF malicious packages DB and Backstabber's Knife Collection.
+- Wire the local 0.5B LoRA adapter into the live OpenCode plugin once you choose to re-enable it; keep expanding the inert synthetic dataset with adversarial paraphrases and re-evaluate against the blind benchmark before swapping adapters.
+- Optional package-level ML intent scorer trained on OpenSSF malicious packages DB and Backstabber's Knife Collection (separate from the shell-command Auto-Reviewer).
 - Phone approval transport bridging `notification` payloads over Tailscale to MODO (kept AI-free per `MODO/AGENTS.md`).
 - Two-phase install→import delayed-payload check and copy-on-write project overlay.
 - Shell heredoc / commit-message false-positive reduction: gate executable tokens only, while still inspecting anything passed to `bash -c`, `python -c`, `eval`, etc. (Do not blanket-ignore single quotes — that opens an evasion hole.)
@@ -117,4 +127,4 @@ python3 tools/validate_harness.py                  # all HDD test cases
 python3 tools/validate_harness.py --case TC02      # one case at a time
 ```
 
-Each test case is a self-contained, well-commented file in `~/SUPER_SPACE/hades-lab/test-cases/`, copied into `~/SUPER_SPACE/hades-lab/kali-workspace/` before gating. Results and detection/false-positive/latency metrics are written to `~/SUPER_SPACE/hades-lab/artifacts/validation-report.json`. Current suite: **8/8 cases pass, 100% detection, 0% false positives, median 0.69 ms, p95 61.44 ms**; **31 pytest tests pass**.
+Each test case is a self-contained, well-commented file in `~/SUPER_SPACE/hades-lab/test-cases/`, copied into `~/SUPER_SPACE/hades-lab/kali-workspace/` before gating. Results and detection/false-positive/latency metrics are written to `~/SUPER_SPACE/hades-lab/artifacts/validation-report.json`. Current suite: **8/8 cases pass, 100% detection, 0% false positives, median 0.69 ms, p95 60.76 ms**; **31 pytest tests pass**.

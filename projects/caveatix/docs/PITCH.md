@@ -52,15 +52,16 @@ Every verdict carries: `allow | review | block`, a numeric score, capability fla
 ## Proof today (live on Hades)
 
 - 8 simulated real-world cases on the 1 TB HDD workspace: benign dev baseline, user-owned MCP toolkit, malicious credential harvester, slopsquatted `setup.py`, poisoned MCP description + taint chain, OpenCode V2 shell gate + one-time command trust, our own Hades Lab Ops MCP toolkit guardrails (rug-pull / poisoned tool / persistent deny), and the auto-approval/denial path + false-positive regression suite.
-- **100% detection, 0% false positives**, median **0.69 ms**, p95 **61.44 ms** (only the actual sandbox cases).
-- **31 unit/integration tests passing**, 8 development loops committed and pushed; native OpenCode V2 plugin (`caveatix.gate`) now auto-decides REVIEW via model adjudicator + deterministic fail-closed fallback (currently unhooked from live OpenCode on Hades by request).
+- **100% detection, 0% false positives**, median **0.69 ms**, p95 **60.76 ms** (only the actual sandbox cases).
+- **31 unit/integration tests passing**, 9 development loops committed and pushed; native OpenCode V2 plugin (`caveatix.gate`) now auto-decides REVIEW via model adjudicator + deterministic fail-closed fallback (currently unhooked from live OpenCode on Hades by request).
+- **Free local 0.5B Auto-Reviewer prototype** (`Qwen2.5-Coder-0.5B-Instruct` + MLX LoRA on the Mac M2, artifacts on the 1 TB HDD): 100% deny recall on held-out test (97.0% acc, 5 benign FPs), 28/28 hand benchmark, 48/48 OOD probes, 24/24 malicious blocked on blind same-context benchmark (94.7% acc, 2 benign FPs). No malicious case was allowed; invalid output falls back to deny. No cloud model quota required.
 
 ## What it deliberately is *not*
 
 - Not full prevention — no security tool can guarantee that; Caveatix reduces blast radius and catches suspicious behavior early.
 - Not a heavy endpoint_agent or kernel-level monitor — no sudo, no eBPF, no always-on daemon slowing down trusted dev commands.
 - Not region-specific, not tied to any local payment/language/regulator, not ethnicity-based.
-- Not ML-dependent: deterministic rules are authoritative today; a locally-trained intent scorer is an optional future second opinion for novel threats.
+- Not ML-dependent: deterministic rules remain authoritative for hard blocks and fast paths; the small local Auto-Reviewer only adjudicates uncertain REVIEW shell actions and fails closed when unavailable.
 
 ## Why this can be a company
 

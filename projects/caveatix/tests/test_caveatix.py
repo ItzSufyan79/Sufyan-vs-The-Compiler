@@ -434,6 +434,19 @@ def test_auto_decision_endpoint_audits_model_allow_and_deny(tmp_path, monkeypatc
     assert audit[-1]["verdict_id"] == "abc123abc123" and audit[-1]["effect"] == "allow"
     assert audit[-1]["remember"] is False
 
+    local = client.post("/auto-decision", json={
+        "verdict_id": "abc123abc123",
+        "effect": "allow",
+        "reason": "local model approved temp cleanup",
+        "model": "caveatix-local",
+        "source": "local-model",
+        "action": "shell",
+        "session_id": "ses_auto_local",
+    }).json()
+    assert local["approved_by"] == "caveatix-auto-model"
+    audit = client.get("/audit").json()
+    assert audit[-1]["source"] == "local-model" and audit[-1]["model"] == "caveatix-local"
+
     fallback = client.post("/auto-decision", json={
         "verdict_id": "def456def456",
         "effect": "deny",

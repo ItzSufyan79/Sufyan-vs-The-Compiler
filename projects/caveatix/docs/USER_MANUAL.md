@@ -173,6 +173,7 @@ What it does on every `shell` command OpenCode's permission scanner produces:
 - One-time trust works for shell commands too: `caveatix trust allow <verdict_id>` pins SHA-256 of the exact command; the next identical command passes silently (`TRUST_GRANT_MATCH`, `auto_approved=true`). A changed command goes back through REVIEW; `caveatix trust deny <verdict_id>` is persistent; hard blocks can never be overridden by a grant.
 - False-positive hardening in this loop: benign dev commands that merely mention `caveatix`/`sandbox`/`bwrap` in a path or argument are no longer flagged `CMD_SANDBOX_EVASION`; canary env vars are loaded inside the `bwrap` sandbox from a private env file instead of `bwrap --setenv` argv, so `ps aux` inside detonation no longer trips `DYN_CANARY_LEAK`.
 - `/caveatix` slash command pushes gate health + last 5 verdicts to your phone.
+- **Local model option:** set `CAVEATIX_OPENCODE_AUTO_LOCAL_URL` (e.g. `http://127.0.0.1:8088`, an SSH tunnel to `mlx_lm.server` on the Mac running the LoRA adapter from `projects/caveatix/ml/`) and the plugin calls that OpenAI-compatible endpoint instead of OpenCode's cloud `generate.text`. Same strict prompt/JSON parsing, `source=local-model` in audit, same deterministic fallback (`deny`). Local requests never touch the cloud and never see hard-blocked commands. Optional knobs: `CAVEATIX_OPENCODE_AUTO_LOCAL_MODEL` (default `default`), `CAVEATIX_OPENCODE_AUTO_LOCAL_NAME` (default `caveatix-local`), `CAVEATIX_OPENCODE_AUTO_LOCAL_TIMEOUT_MS` (default: same as `AUTO_TIMEOUT_MS`).
 - Env knobs: `CAVEATIX_API` (`http://127.0.0.1:8787`), `CAVEATIX_OPENCODE_TIMEOUT_MS` (2500), `CAVEATIX_OPENCODE_FAIL` (`ask`|`deny`|`allow`, default `ask` — fail-closed if the service is down), `CAVEATIX_OPENCODE_PUSH` (`0` disables phone push), `CAVEATIX_OPENCODE_ACTIONS` (`shell`), `CAVEATIX_OPENCODE_REVIEW_MODE` (`auto`|`ask`|`allow`|`deny`, default `auto`), `CAVEATIX_OPENCODE_AUTO_MODEL` (`providerID/modelID`, default: OpenCode's current default model), `CAVEATIX_OPENCODE_AUTO_TIMEOUT_MS` (12000), `CAVEATIX_OPENCODE_AUTO_FALLBACK` (`deny`|`allow`|`ask`, default `deny`).
 - On the Mac, install the same file into `~/.config/opencode/plugins/` and point `CAVEATIX_API` at a local Caveatix instance (or over Tailscale to Hades).
 
@@ -193,7 +194,7 @@ PYTHONPATH=~/Sufyan-vs-The-Compiler/projects/caveatix \
 cd ~/Sufyan-vs-The-Compiler/projects/caveatix && pytest -q
 ```
 
-Current cases: `TC01` benign dev baseline, `TC02` one-time MCP trust, `TC03` malicious credential harvester, `TC04` slopsquat `setup.py`, `TC05` MCP prompt injection + taint, `TC06` OpenCode shell gate + one-time command trust, `TC07` our own Hades Lab Ops MCP toolkit guardrails (first-use review, hash-pinned grant, rug-pull diff, poisoned tool block, persistent deny), `TC08` auto-approval/denial path + false-positive regression (mentions of caveatix/sandbox, `ps aux` canary). Current result: **8/8, 100% detection, 0% FP, median 0.69 ms, p95 61.44 ms**.
+Current cases: `TC01` benign dev baseline, `TC02` one-time MCP trust, `TC03` malicious credential harvester, `TC04` slopsquat `setup.py`, `TC05` MCP prompt injection + taint, `TC06` OpenCode shell gate + one-time command trust, `TC07` our own Hades Lab Ops MCP toolkit guardrails (first-use review, hash-pinned grant, rug-pull diff, poisoned tool block, persistent deny), `TC08` auto-approval/denial path + false-positive regression (mentions of caveatix/sandbox, `ps aux` canary). Current result: **8/8, 100% detection, 0% FP, median 0.69 ms, p95 60.76 ms**.
 
 ---
 
@@ -209,6 +210,10 @@ Current cases: `TC01` benign dev baseline, `TC02` one-time MCP trust, `TC03` mal
 | `CAVEATIX_ALLOW_REVIEW` | `0` | MCP proxy review bypass (off) |
 | `CAVEATIX_OPENCODE_REVIEW_MODE` | `auto` | OpenCode plugin REVIEW handling: `auto` (model auto-reviewer), `ask` (legacy manual prompt), `allow` / `deny` (deterministic) |
 | `CAVEATIX_OPENCODE_AUTO_FALLBACK` | `deny` | What the auto-reviewer does when the model is unavailable/invalid: `deny`, `allow`, or `ask` |
+| `CAVEATIX_OPENCODE_AUTO_LOCAL_URL` | unset | OpenAI-compatible local model base URL (e.g. `http://127.0.0.1:8088`); when set, local model replaces cloud `generate.text` |
+| `CAVEATIX_OPENCODE_AUTO_LOCAL_MODEL` | `default` | Model name sent to the local server |
+| `CAVEATIX_OPENCODE_AUTO_LOCAL_NAME` | `caveatix-local` | Model label recorded in the audit trail |
+| `CAVEATIX_OPENCODE_AUTO_LOCAL_TIMEOUT_MS` | `AUTO_TIMEOUT_MS` | Local model request timeout (fail-closed fallback on timeout) |
 
 **`bwrap` (default on Hades):** restricted root — only `/usr`, `/bin`, `/lib`, `/etc` read-only; `/home`, `/root`, `/run`, `/var` are empty tmpfs; `--unshare-net`, `--unshare-pid`, memory/file-size caps; realistic canary credentials (`AWS_ACCESS_KEY_ID`, `GITHUB_TOKEN`, `OPENAI_API_KEY`, OpenSSH key), redacted from audit; only exact file paths named in the command are bind-mounted read-only.
 

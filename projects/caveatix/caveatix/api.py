@@ -70,7 +70,7 @@ def auto_decision(body: AutoDecisionRequest) -> dict:
         "source": body.source,
         "action": body.action,
         "session_id": body.session_id,
-        "approved_by": "caveatix-auto-model" if body.source == "model" else f"caveatix-auto-{body.source}",
+        "approved_by": "caveatix-auto-model" if body.source in {"model", "local-model"} else f"caveatix-auto-{body.source}",
         "remember": False,
     }
     _append_audit(record)
